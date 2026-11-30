@@ -5,12 +5,20 @@ with additive isotropic Gaussian noise (σ sweep). Follows the "train
 clean / test noisy" paradigm — the classifier/features are never touched,
 only what happens on the test side.
 
+The classifiers are trained with the exact same code path as the main
+classification results (run_downstream_classifiers.py's LogReg,
+run_downstream_mlp_es.py's "mlp_v2_256_wd1e-3_es02" MLP), imported rather
+than reimplemented, using the main results' seed (model_seed=2) — see
+_fit_classifier(). No trained model objects are persisted anywhere in the
+main pipeline, so they are retrained here rather than loaded.
+
 Outputs
 -------
-  <out_dir>/feat_noise/sw{sw}_ls{ls}_fold{k}_sigma{s}.json
+  <out_dir>/feat_noise_v2/sw{sw}_ls{ls}_fold{k}_sigma{s}.json
 
 Each JSON: sw, label_set, fold, noise_type, noise_level,
-           classifier, f1_macro, f1_per_class, accuracy, class_names.
+           classifier, f1_macro, f1_per_class, accuracy, class_names,
+           model_seed, noise_seed.
 """
 
 import argparse
@@ -20,13 +28,12 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score
-from sklearn.neural_network import MLPClassifier
 from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from suplat.data.label_sets import (
     ALL_CLASS_NAMES,
@@ -34,22 +41,41 @@ from suplat.data.label_sets import (
     apply_label_set,
 )
 
+# Imported (not reimplemented) so the feature-noise classifiers are
+# identical to the ones used for the main classification results.
+from run_downstream_mlp_es import train_mlp_es, predict_mlp
+from run_downstream_classifiers import make_lr_classifier
+
 
 # ---------------------------------------------------------------------------
 # Classifier factory
 # ---------------------------------------------------------------------------
 
-def _make_clf(name, seed=42):
+def _fit_classifier(name, X_tr, y_tr, model_seed):
+    """Fit classifier `name` using exactly the main-results code path, so
+    the feature-noise experiment measures the same classifier reported in
+    Fig. 6 / Table B.2, not a reimplementation of it. Returns a
+    predict(X) -> y_pred callable.
+
+    `model_seed` must equal the seed used for the main results (seed=2)
+    — NOT the `noise_seed` used elsewhere in this script for the additive
+    Gaussian noise. Keeping them separate means which classifier runs first
+    never changes the noise draw, and changing one later can't accidentally
+    perturb the other.
+    """
     if name == "lr":
-        return LogisticRegression(max_iter=1000, C=1.0, random_state=seed)
+        # Same call as run_downstream_classifiers.py's "lr" entry in _specs
+        # (max_iter=1000, C=1.0, random_state=seed).
+        clf = make_lr_classifier(C=1.0, seed=model_seed)
+        clf.fit(X_tr, y_tr)
+        return clf.predict
     if name == "mlp":
-        return MLPClassifier(
-            hidden_layer_sizes=(256,),
-            max_iter=200,
-            early_stopping=True,
-            validation_fraction=0.1,
-            random_state=seed,
-        )
+        # Same call as run_downstream_mlp_es.py's run_v2_es() for the
+        # "mlp_v2_256_wd1e-3_es02" variant (hidden=[256], weight_decay=1e-3);
+        # val_fraction/patience/max_epochs take the module's defaults
+        # (0.2 / 20 / 300) — identical to the main results.
+        model, *_ = train_mlp_es(X_tr, y_tr, [256], 1e-3, model_seed, is_pure=True)
+        return lambda X: predict_mlp(model, X, is_pure=True)[0]
     raise ValueError(f"Unknown classifier: {name}")
 
 
@@ -78,7 +104,8 @@ def _process_fold(
     feature_type: str,
     feat_sigmas,
     classifiers,
-    seed: int,
+    model_seed: int,
+    noise_seed: int,
     out_dir: Path,
     data_seed,
     force: bool = False,
@@ -171,18 +198,26 @@ def _process_fold(
     feat_std = scaler.scale_.astype(np.float32)   # shape (n_feat,)
 
     # ── Output dirs ───────────────────────────────────────────────────────
-    fn_out  = out_dir / "feat_noise"
+    # "feat_noise_v2": classifiers retrained with the exact main-results code
+    # path (model_seed=2) — see _fit_classifier(). Written to a new subdir
+    # so the old "feat_noise/" results (sklearn MLP, seed=42; not the
+    # classifier used for the main results) are kept for comparison rather
+    # than overwritten.
+    fn_out  = out_dir / "feat_noise_v2"
     fn_out.mkdir(parents=True, exist_ok=True)
 
-    rng = np.random.default_rng(seed)
+    # Two separate RNGs/seeds by design (see _fit_classifier docstring):
+    # `noise_seed` only drives the additive Gaussian noise below; `model_seed`
+    # only drives classifier construction/training and must match the main
+    # results (seed=2) for the sigma=0 comparison to be meaningful.
+    rng = np.random.default_rng(noise_seed)
 
     # ── Feature noise loop ────────────────────────────────────────────────
     # Train classifiers ONCE on clean scaled train, then evaluate on noisy test
     if is_multiclass:
         for clf_name in classifiers:
-            clf = _make_clf(clf_name, seed=seed)
             try:
-                clf.fit(X_tr_sc, y_tr_int)
+                predict_fn = _fit_classifier(clf_name, X_tr_sc, y_tr_int, model_seed)
             except Exception as e:
                 print(f"  [warn] clf={clf_name} fit failed: {e}", flush=True)
                 continue
@@ -199,7 +234,7 @@ def _process_fold(
                     # We parameterise as "sigma std units" in the SCALED space.
                     X_te_noisy = X_te_sc + sigma * noise
 
-                y_pred = clf.predict(X_te_noisy)
+                y_pred = predict_fn(X_te_noisy)
                 result = {
                     "sw":          sw,
                     "label_set":   label_set,
@@ -207,6 +242,8 @@ def _process_fold(
                     "noise_type":  "feature",
                     "noise_level": sigma,
                     "classifier":  clf_name,
+                    "model_seed":  model_seed,
+                    "noise_seed":  noise_seed,
                     **_metrics(y_te_int, y_pred, class_names),
                 }
                 with open(_out_path, "w") as fh:
@@ -241,8 +278,15 @@ def main():
     parser.add_argument("--classifiers",   nargs="+", default=["lr", "mlp"])
     parser.add_argument("--data_seed",     type=int, default=2)
     parser.add_argument("--training_seed", type=int, default=2)
+    parser.add_argument("--model_seed",    type=int, default=2,
+                        help="Seed for classifier construction/training. "
+                             "Must match the main results' seed (2) so the "
+                             "retrained classifier matches the one reported "
+                             "in the main classification results.")
     parser.add_argument("--seed",          type=int, default=42,
-                        help="RNG seed for noise and classifier init.")
+                        help="RNG seed for the additive Gaussian noise only "
+                             "(kept separate from --model_seed; see "
+                             "_fit_classifier docstring).")
     parser.add_argument("--force", action="store_true",
                         help="Overwrite existing result JSONs instead of skipping them.")
     args = parser.parse_args()
@@ -285,7 +329,8 @@ def main():
                     feature_type = args.feature_type,
                     feat_sigmas  = args.feat_sigmas,
                     classifiers  = args.classifiers,
-                    seed         = args.seed,
+                    model_seed   = args.model_seed,
+                    noise_seed   = args.seed,
                     out_dir      = out_dir,
                     data_seed    = args.data_seed,
                     force        = args.force,

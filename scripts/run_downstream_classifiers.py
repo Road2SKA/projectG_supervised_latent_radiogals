@@ -39,6 +39,14 @@ from suplat.data.label_sets import (
 )
 
 
+def make_lr_classifier(C: float, seed: int) -> LogisticRegression:
+    """Single source of truth for the LogReg used in the main classification
+    results; imported by scripts/noise_robustness_classifiers.py so the
+    feature-noise experiment trains an identical classifier instead of a
+    copy that can silently drift out of sync."""
+    return LogisticRegression(max_iter=1000, C=C, random_state=seed)
+
+
 def evaluate_metrics(y_true: np.ndarray, y_pred: np.ndarray,
                      y_prob: np.ndarray, class_names: list,
                      is_binary: bool = False) -> dict:
@@ -432,10 +440,9 @@ def process_run(run_dir: Path, feature_type: str, label_set: str,
          MultiOutputClassifier(KNeighborsClassifier(n_neighbors=min(n_neighbors, len(X_train)),
                                                     metric="euclidean", n_jobs=-1))),
         ("lr",  lr_path,
-         LogisticRegression(max_iter=1000, C=lr_C, random_state=seed)
+         make_lr_classifier(lr_C, seed)
          if is_multiclass else
-         MultiOutputClassifier(LogisticRegression(max_iter=1000, C=lr_C,
-                                                  random_state=seed))),
+         MultiOutputClassifier(make_lr_classifier(lr_C, seed))),
         ("gp",  gp_path,
          GaussianProcessClassifier(kernel=RBF(1.0), multi_class="one_vs_rest", random_state=seed)
          if is_multiclass else
