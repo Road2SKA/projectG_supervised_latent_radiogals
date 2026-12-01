@@ -65,13 +65,15 @@ def get_augmentation(name: str) -> T.Compose:
     Return a named augmentation pipeline.
 
     Args:
-        name: 'quart', 'cont', 'quart_ext', 'cont_ext', or 'baronperez'
-            quart      — flip + quarter-turn rotation (lossless)
-            cont       — flip + continuous rotation
-            quart_ext  — crop + flip + quarter-turn rotation + noise + intensity scaling
-            cont_ext   — crop + flip + continuous rotation + noise + intensity scaling
-            baronperez — tight crop + vertical-flip + full rotation + contrast jitter
-                         (Barón-Pérez et al. style; no horizontal flip)
+        name: 'quart', 'cont', 'quart_ext', 'quart_ext_nonoise', 'cont_ext', or 'baronperez'
+            quart             — flip + quarter-turn rotation (lossless)
+            cont              — flip + continuous rotation
+            quart_ext         — crop + flip + quarter-turn rotation + noise + intensity scaling
+            quart_ext_nonoise — same as quart_ext, minus GaussianNoise (diagnostic variant,
+                                 for isolating the effect of the noise term)
+            cont_ext          — crop + flip + continuous rotation + noise + intensity scaling
+            baronperez        — tight crop + vertical-flip + full rotation + contrast jitter
+                                 (Barón-Pérez et al. style; no horizontal flip)
 
     Returns:
         T.Compose pipeline
@@ -97,6 +99,19 @@ def get_augmentation(name: str) -> T.Compose:
             GaussianNoise(std=0.05),
             IntensityScaling(scale=0.2),
         ])
+    elif name == "quart_ext_nonoise":
+        # Identical to "quart_ext" (same transforms, same parameters, same
+        # order) with GaussianNoise removed — kept as a separate named
+        # pipeline rather than a flag so it is independently cacheable/
+        # selectable via --augmentation, e.g. to isolate how much of
+        # quart_ext's effect on encodings comes from the noise term alone.
+        return T.Compose([
+            T.RandomResizedCrop(89, scale=(0.5, 1.0)),
+            T.RandomHorizontalFlip(),
+            T.RandomVerticalFlip(),
+            QuarterTurnRotation(),
+            IntensityScaling(scale=0.2),
+        ])
     elif name == "cont_ext":
         return T.Compose([
             T.RandomResizedCrop(89, scale=(0.5, 1.0)),
@@ -114,4 +129,5 @@ def get_augmentation(name: str) -> T.Compose:
             ContrastJitter(low=0.0, high=1.1),
         ])
     else:
-        raise ValueError(f"Unknown augmentation: '{name}'. Choose from: quart, cont, quart_ext, cont_ext, baronperez")
+        raise ValueError(f"Unknown augmentation: '{name}'. Choose from: "
+                         "quart, cont, quart_ext, quart_ext_nonoise, cont_ext, baronperez")

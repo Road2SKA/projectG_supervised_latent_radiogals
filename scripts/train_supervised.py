@@ -1,0 +1,292 @@
+"""
+train_supervised.py — train ONE fully-supervised ENB0 configuration directly
+on images (no precomputed BYOL embeddings). Mirrors scripts/train_head.py in
+every respect EXCEPT the model and the inputs:
+
+  train_head.py:        precomputed embeddings -> Linear/MLP head
+  train_supervised.py:  raw images -> EfficientNet-B0 (ImageNet init) -> Linear(1280, n_classes),
+                         the WHOLE network trained end-to-end (no freezing).
+
+Model: reuses create_efficientnet_b0_backbone() from
+suplat/models/byol_models.py:83-111 (ImageNet-pretrained weights, first conv
+averaged to 1 input channel, classifier replaced by Dropout(0.2)). The
+Sequential(backbone, Flatten, Linear(1280, n_classes)) wrapping below is the
+exact same construction as the 'enb0' branch of build_model() in
+train_baseline_classifier.py:215-221 — i.e. this is that script's Supervised
+mode (--training_mode full, no --byol_checkpoint), just driven by this
+project's grid-search CLI/output conventions instead.
+
+Label set is fixed to "initial_pure", same as train_head.py and
+make_val_split.py. --splits-dir/{train_sub_idx,val_idx}.npy are DATASET-level
+indices (into images_filtered.npy/labels_filtered.npy directly — there is no
+embedding-row reordering to undo here, unlike train_head.py, since we index
+the image array itself). Test-set files are never read by this script.
+"""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+from sklearn.metrics import accuracy_score, f1_score
+from torch.utils.data import DataLoader, Dataset
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from suplat.data.augmentations import get_augmentation
+from suplat.data.label_sets import apply_label_set, class_names_for
+from suplat.models.byol_models import create_efficientnet_b0_backbone
+
+# ── fixed configuration (not swept via CLI — see module docstring) ──────────
+LABEL_SET = "initial_pure"
+BATCH_SIZE = 256
+MAX_EPOCHS = 200
+PATIENCE = 20
+NUM_WORKERS = 4
+DEFAULT_DATA_DIR = Path("/users/mbredber/p3_SUPLAT/data/preprocessed/lotss")
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(
+        description="Train one fully-supervised ENB0 classifier directly on images."
+    )
+    ap.add_argument("--splits-dir", required=True, type=Path,
+                    help="Dir containing train_sub_idx.npy / val_idx.npy (see make_val_split.py).")
+    ap.add_argument("--aug", required=True, choices=["off", "quart_ext_nonoise"],
+                    help="'off': train on clean images. 'quart_ext_nonoise': "
+                         "get_augmentation('quart_ext_nonoise') applied on-the-fly to "
+                         "TRAINING images only — val is always clean either way.")
+    ap.add_argument("--lr", required=True, type=float)
+    ap.add_argument("--wd", required=True, type=float)
+    ap.add_argument("--seed", required=True, type=int,
+                    help="Seeds: model init (torch/cuda) and the training DataLoader's "
+                         "shuffle + augmentation RNG (its own torch.Generator).")
+    ap.add_argument("--out-dir", required=True, type=Path)
+    ap.add_argument("--overwrite", action="store_true",
+                    help="Allow writing into an --out-dir that already exists.")
+    ap.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR,
+                    help="Dir containing images_filtered.npy and labels_filtered.npy "
+                         "(default matches make_val_split.py's default).")
+    return ap.parse_args()
+
+
+class ImageLabelDataset(Dataset):
+    """Mirrors RadioImageDataset in train_baseline_classifier.py:67-83: adds a
+    channel dim if missing, optionally applies `transform` in __getitem__.
+    `transform` is only ever passed for the TRAINING set here (val uses
+    transform=None, i.e. clean images)."""
+
+    def __init__(self, images, labels, transform=None):
+        if images.ndim == 3:
+            images = images[:, np.newaxis, :, :]  # (N, H, W) -> (N, 1, H, W)
+        self.images = torch.from_numpy(images.astype(np.float32))
+        self.labels = torch.from_numpy(labels.astype(np.int64))
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, idx):
+        x = self.images[idx]
+        if self.transform is not None:
+            x = self.transform(x)
+        return x, self.labels[idx]
+
+
+def build_model(n_classes):
+    """Same construction as build_model()'s 'enb0' branch in
+    train_baseline_classifier.py:215-221: ImageNet-pretrained EfficientNet-B0
+    backbone (1 input channel, Dropout(0.2) in place of the ImageNet
+    classifier) + a freshly/randomly-initialised Linear(1280, n_classes) head.
+    The whole thing is trained end-to-end — nothing is frozen."""
+    backbone = create_efficientnet_b0_backbone(num_channels=1)  # dropout_rate=0.2 default
+    return nn.Sequential(backbone, nn.Flatten(), nn.Linear(1280, n_classes))
+
+
+def main():
+    args = parse_args()
+
+    # ── guardrail: --out-dir must live under $PERSIST_DIR/outputs/grids_seed1/ ──
+    # Identical check to train_head.py: PERSIST_DIR is read from the
+    # environment (must be `export`ed by whatever sbatch script launches
+    # this), and --out-dir must resolve to that path or a subdirectory of it.
+    persist_dir = os.environ.get("PERSIST_DIR")
+    if not persist_dir:
+        sys.exit("ERROR: PERSIST_DIR environment variable is not set "
+                  "(export it before running — see jobs/*.sh).")
+    allowed_root = (Path(persist_dir) / "outputs" / "grids_seed1").resolve()
+    out_dir = args.out_dir.resolve()
+    try:
+        out_dir.relative_to(allowed_root)
+    except ValueError:
+        sys.exit(f"ERROR: --out-dir must be inside {allowed_root} (got: {out_dir}).")
+
+    if out_dir.exists() and not args.overwrite:
+        sys.exit(f"ERROR: {out_dir} already exists. Pass --overwrite to replace it.")
+
+    # ── seeding ───────────────────────────────────────────────────────────────
+    # torch/cuda: model init — specifically the freshly-constructed
+    # Linear(1280, n_classes) head (the EfficientNet-B0 backbone itself is
+    # ImageNet-pretrained + a deterministic channel-averaged first conv, so it
+    # carries no random init of its own) and dropout's forward-pass randomness
+    # during training. A separate torch.Generator (below) seeds the training
+    # DataLoader's shuffling and worker reseeding, which in turn determines
+    # the quart_ext_nonoise transforms' randomness (see prior analysis in
+    # extract_cv_projections.py: those transforms draw from torch's RNG, so
+    # DataLoader worker reseeding is what makes them reproducible).
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(args.seed)
+
+    # ── labels: initial_pure via apply_label_set, same as train_head.py ──────
+    labels_full = np.load(args.data_dir / "labels_filtered.npy")  # (N_total, 20) multi-hot
+
+    def pure_classes(dataset_idx):
+        labels_sub, pure_mask = apply_label_set(labels_full[dataset_idx], LABEL_SET)
+        if not pure_mask.all():
+            raise ValueError(
+                f"{(~pure_mask).sum()}/{len(dataset_idx)} sources from --splits-dir "
+                f"are not '{LABEL_SET}' — expected make_val_split.py to have already "
+                "dropped these.")
+        return labels_sub.argmax(axis=1)
+
+    # ── dataset-level indices from make_val_split.py — never test files ─────
+    train_sub_idx = np.load(args.splits_dir / "train_sub_idx.npy")
+    val_idx       = np.load(args.splits_dir / "val_idx.npy")
+
+    y_train = pure_classes(train_sub_idx)
+    y_val   = pure_classes(val_idx)
+    class_names = class_names_for(LABEL_SET)
+    n_classes = len(class_names)
+
+    # ── images: images_filtered.npy / 255, indexed directly by dataset index ──
+    # (unlike train_head.py's embeddings, images_filtered.npy IS in dataset-
+    # index order already — no train_index.npy-style remapping needed here.)
+    images_full = np.load(args.data_dir / "images_filtered.npy").astype(np.float32) / 255.0
+    X_train_imgs = images_full[train_sub_idx]
+    X_val_imgs   = images_full[val_idx]
+
+    # ── on-the-fly augmentation for TRAINING images only; val is always clean ──
+    train_transform = None if args.aug == "off" else get_augmentation(args.aug)
+    train_ds = ImageLabelDataset(X_train_imgs, y_train, transform=train_transform)
+    val_ds   = ImageLabelDataset(X_val_imgs,   y_val,   transform=None)
+
+    # Seeded generator for the train loader: covers shuffling AND (via
+    # PyTorch's worker-reseeding from this generator's base_seed) the
+    # quart_ext_nonoise transform's randomness when NUM_WORKERS > 0.
+    train_generator = torch.Generator().manual_seed(args.seed)
+    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True,
+                              num_workers=NUM_WORKERS, generator=train_generator)
+    # Val: shuffle=False so val_probs rows below line up with y_val's order.
+    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False,
+                            num_workers=NUM_WORKERS)
+
+    # ── config.json — written before training starts so a crashed/timed-out
+    #    run still leaves a record of what was attempted ─────────────────────
+    out_dir.mkdir(parents=True, exist_ok=True)
+    config = {
+        "model": "enb0_supervised", "splits_dir": str(args.splits_dir),
+        "data_dir": str(args.data_dir),
+        "aug": args.aug, "lr": args.lr, "wd": args.wd, "seed": args.seed,
+        "label_set": LABEL_SET, "class_names": class_names, "n_classes": n_classes,
+        "n_train": len(train_sub_idx), "n_val": len(val_idx),
+        "batch_size": BATCH_SIZE, "max_epochs": MAX_EPOCHS, "patience": PATIENCE,
+    }
+    with open(out_dir / "config.json", "w") as f:
+        json.dump(config, f, indent=2)
+
+    # ── model / optimiser / loss ──────────────────────────────────────────────
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = build_model(n_classes).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
+    criterion = nn.CrossEntropyLoss()  # unweighted — see train_baseline_classifier.py /
+                                        # run_downstream_mlp_es.py precedent: neither
+                                        # weights the 'initial_pure' CE loss by default.
+
+    best_val_f1 = -1.0
+    best_epoch = 0
+    # Clone to CPU (not a plain deepcopy left on-device) to avoid holding two
+    # full ENB0 copies in GPU memory at once — same pattern as
+    # train_baseline_classifier.py's own best_state bookkeeping.
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    no_improve = 0
+    history = []
+
+    def run_validation():
+        """One full pass over val_loader, model.eval() + no_grad. Returns
+        (val_loss, val_probs) with val_probs rows in val_idx order (shuffle=False)."""
+        model.eval()
+        val_loss_total = 0.0
+        all_probs = []
+        with torch.no_grad():
+            for xb, yb in val_loader:
+                xb, yb = xb.to(device), yb.to(device)
+                logits = model(xb)
+                val_loss_total += criterion(logits, yb).item() * len(yb)
+                all_probs.append(torch.softmax(logits, dim=1).cpu().numpy())
+        return val_loss_total / len(y_val), np.concatenate(all_probs, axis=0)
+
+    for epoch in range(1, MAX_EPOCHS + 1):
+        model.train()
+        epoch_loss = 0.0
+        for xb, yb in train_loader:
+            xb, yb = xb.to(device), yb.to(device)
+            optimizer.zero_grad()
+            loss = criterion(model(xb), yb)
+            loss.backward()
+            optimizer.step()
+            epoch_loss += loss.item() * len(yb)
+        train_loss = epoch_loss / len(y_train)
+
+        val_loss, val_probs_np = run_validation()
+        val_preds = val_probs_np.argmax(axis=1)
+        val_macro_f1 = f1_score(y_val, val_preds, average="macro", zero_division=0)
+
+        history.append({
+            "epoch": epoch, "train_loss": train_loss,
+            "val_loss": val_loss, "val_macro_f1": val_macro_f1,
+        })
+
+        if val_macro_f1 > best_val_f1:
+            best_val_f1 = val_macro_f1
+            best_epoch = epoch
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            no_improve = 0
+        else:
+            no_improve += 1
+            if no_improve >= PATIENCE:
+                print(f"Early stopping at epoch {epoch} "
+                      f"(no improvement for {PATIENCE} epochs).")
+                break
+
+    # ── restore best epoch's weights before computing/saving final val outputs ──
+    model.load_state_dict(best_state)
+    _, val_probs_np = run_validation()
+    val_preds = val_probs_np.argmax(axis=1)
+
+    val_metrics = {
+        "best_epoch": best_epoch,
+        "val_macro_f1": float(f1_score(y_val, val_preds, average="macro", zero_division=0)),
+        "val_f1_per_class": f1_score(
+            y_val, val_preds, average=None, labels=list(range(n_classes)), zero_division=0
+        ).tolist(),
+        "val_accuracy": float(accuracy_score(y_val, val_preds)),
+        "class_names": class_names,
+    }
+
+    with open(out_dir / "history.json", "w") as f:
+        json.dump(history, f, indent=2)
+    with open(out_dir / "val_metrics.json", "w") as f:
+        json.dump(val_metrics, f, indent=2)
+    np.save(out_dir / "val_probs.npy", val_probs_np)
+
+    print(f"Best epoch {best_epoch}: val_macro_f1={val_metrics['val_macro_f1']:.4f}  "
+          f"val_accuracy={val_metrics['val_accuracy']:.4f}")
+    print(f"Outputs written to: {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

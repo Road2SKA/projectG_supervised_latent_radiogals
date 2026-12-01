@@ -80,7 +80,8 @@ def byol_loss(
 # EMBEDDING EXTRACTION
 # =============================================================================
 
-def extract_embeddings_from_loader(model, dataloader, model_type, device, max_batches=None):
+def extract_embeddings_from_loader(model, dataloader, model_type, device, max_batches=None,
+                                    use_augmented=False):
     """
     Extract projections from a DataLoader using the trained model.
 
@@ -90,6 +91,10 @@ def extract_embeddings_from_loader(model, dataloader, model_type, device, max_ba
         model_type:   'efficientnet-b0', 'convnet', or 'original'
         device:       torch.device to run inference on
         max_batches:  Limit number of batches (None = all)
+        use_augmented: if True, run the model on x1_trans (the augmented copy)
+                       instead of x1 (the clean image). Lets a caller draw
+                       reproducible augmented "views" of a split by feeding in
+                       a DataLoader whose transform/generator seed it controls.
 
     Returns:
         projections: (N, D) array of projected embeddings
@@ -102,28 +107,34 @@ def extract_embeddings_from_loader(model, dataloader, model_type, device, max_ba
             if max_batches and batch_idx >= max_batches:
                 break
 
-            x1 = x1.to(device)
+            x_in = (x1_trans if use_augmented else x1).to(device)
 
             if model_type in ("convnet", "efficientnet-b0", "resnet18", "resnet50", "convnext-tiny"):
-                representation = model.online_encoder(x1)
+                representation = model.online_encoder(x_in)
                 projection = model.online_projector(representation)
             else:  # original
-                projection, _ = model(x1, return_embedding=True, return_projection=True)
+                projection, _ = model(x_in, return_embedding=True, return_projection=True)
 
             all_projections.append(projection.cpu().numpy())
 
     return np.vstack(all_projections)
 
 
-def extract_raw_embeddings_from_loader(model, dataloader, device, max_batches=None):
-    """Extract raw encoder representations (before projector) for all samples."""
+def extract_raw_embeddings_from_loader(model, dataloader, device, max_batches=None,
+                                        use_augmented=False):
+    """Extract raw encoder representations (before projector) for all samples.
+
+    use_augmented: same meaning as in extract_embeddings_from_loader — run on
+    the augmented copy (x1_trans) instead of the clean image (x1).
+    """
     model.eval()
     all_repr = []
     with torch.no_grad():
-        for batch_idx, (x1, *_) in enumerate(tqdm(dataloader, desc="Extracting raw")):
+        for batch_idx, (x1, x1_trans, *_) in enumerate(tqdm(dataloader, desc="Extracting raw")):
             if max_batches and batch_idx >= max_batches:
                 break
-            all_repr.append(model.online_encoder(x1.to(device)).cpu().numpy())
+            x_in = x1_trans if use_augmented else x1
+            all_repr.append(model.online_encoder(x_in.to(device)).cpu().numpy())
     return np.vstack(all_repr)
 
 
