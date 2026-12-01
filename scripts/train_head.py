@@ -21,8 +21,11 @@ Index bookkeeping (read carefully before changing this script):
   each embedding row corresponds to. This script never assumes positional
   alignment between --splits-dir indices and embedding rows.
 
-Test-set files (test_index.npy, test_{projections,encodings}.npy) are never
-read by this script — model selection here is purely train_sub vs. val.
+Test-set files (test_index.npy, test_{projections,encodings}.npy) are only
+read when --eval-test is passed (default off, so default behaviour is
+unchanged) — and even then, only AFTER training/early-stopping/scaler-fitting
+are completely finished, exactly once, on the already-restored best-val-epoch
+model. Test data never influences training, model selection, or the scaler.
 """
 
 import argparse
@@ -82,7 +85,22 @@ def parse_args():
     ap.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR,
                     help="Dir containing labels_filtered.npy (default matches "
                          "make_val_split.py's default).")
+    ap.add_argument("--eval-test", action="store_true", default=False,
+                    help="Also evaluate the restored best-val-epoch model once on "
+                         "the test set (test_idx.npy, restricted to initial_pure "
+                         "rows) after training finishes, writing test_probs.npy / "
+                         "test_metrics.json. Off by default: no change to existing "
+                         "outputs or behaviour.")
     return ap.parse_args()
+
+
+def _path_is_under(path, root):
+    """True if `path` equals `root` or is nested under it."""
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def build_head(in_dim, hidden_sizes, n_classes):
@@ -108,12 +126,16 @@ def main():
     if not persist_dir:
         sys.exit("ERROR: PERSIST_DIR environment variable is not set "
                   "(export it before running — see jobs/*.sh).")
-    allowed_root = (Path(persist_dir) / "outputs" / "grids_seed1").resolve()
+    # grids_seed1_test/ is allowed alongside grids_seed1/ so --eval-test runs
+    # (which, unlike the default, read test-set files) can be kept visibly
+    # separate from the plain val-only grid outputs.
+    allowed_roots = [
+        (Path(persist_dir) / "outputs" / "grids_seed1").resolve(),
+        (Path(persist_dir) / "outputs" / "grids_seed1_test").resolve(),
+    ]
     out_dir = args.out_dir.resolve()
-    try:
-        out_dir.relative_to(allowed_root)
-    except ValueError:
-        sys.exit(f"ERROR: --out-dir must be inside {allowed_root} (got: {out_dir}).")
+    if not any(_path_is_under(out_dir, root) for root in allowed_roots):
+        sys.exit(f"ERROR: --out-dir must be inside one of {allowed_roots} (got: {out_dir}).")
 
     if out_dir.exists() and not args.overwrite:
         sys.exit(f"ERROR: {out_dir} already exists. Pass --overwrite to replace it.")
@@ -327,6 +349,63 @@ def main():
 
     print(f"Best epoch {best_epoch}: val_macro_f1={val_metrics['val_macro_f1']:.4f}  "
           f"val_accuracy={val_metrics['val_accuracy']:.4f}")
+
+    # ── optional: evaluate the restored best-val-epoch model on the test set ──
+    # Everything above (training, early stopping, scaler fit) is already
+    # fully finished by this point — test data is only ever read from here
+    # on, and only once, on `model` as it stands right now (already
+    # model.load_state_dict(best_state)'d for the val eval above).
+    if args.eval_test:
+        test_idx_raw = np.load(args.splits_dir / "test_idx.npy")
+
+        # Unlike train_sub_idx.npy/val_idx.npy (already filtered to
+        # initial_pure by make_val_split.py), test_idx.npy is the RAW test
+        # split, so here we actively drop non-pure rows rather than assert
+        # none exist.
+        test_labels_sub, test_pure_mask = apply_label_set(labels_full[test_idx_raw], LABEL_SET)
+        test_idx = test_idx_raw[test_pure_mask]
+        y_test = test_labels_sub.argmax(axis=1)
+
+        # Dataset index -> embedding row via test_index.npy — a mapping
+        # SEPARATE from train_index.npy's (test_{projections,encodings}.npy
+        # rows follow the test extraction's own order, not train's). Never
+        # assume positional alignment, same rule as train_rows/val_rows above.
+        test_index = np.load(byol_dir / "test_index.npy")
+        test_index_to_row = {int(idx): row for row, idx in enumerate(test_index)}
+        try:
+            test_rows = np.array([test_index_to_row[int(i)] for i in test_idx], dtype=np.int64)
+        except KeyError as e:
+            raise KeyError(
+                f"Dataset index {e} (from test_idx.npy) has no matching row in "
+                f"{byol_dir / 'test_index.npy'}.") from e
+
+        test_clean = np.load(byol_dir / f"test_{feature_name}.npy").astype(np.float32)
+        X_test = test_clean[test_rows]
+        # Same fitted scaler as train/val — transform only, never re-fit.
+        X_test_scaled = scaler.transform(X_test).astype(np.float32)
+        X_test_t = torch.from_numpy(X_test_scaled).to(device)
+
+        model.eval()
+        with torch.no_grad():
+            test_probs_np = torch.softmax(model(X_test_t), dim=1).cpu().numpy()
+        test_preds = test_probs_np.argmax(axis=1)
+
+        test_metrics = {
+            "test_macro_f1": float(f1_score(y_test, test_preds, average="macro", zero_division=0)),
+            "test_f1_per_class": f1_score(
+                y_test, test_preds, average=None, labels=list(range(n_classes)), zero_division=0
+            ).tolist(),
+            "test_accuracy": float(accuracy_score(y_test, test_preds)),
+            "n_test": int(len(test_idx)),
+            "class_names": class_names,
+        }
+        with open(out_dir / "test_metrics.json", "w") as f:
+            json.dump(test_metrics, f, indent=2)
+        np.save(out_dir / "test_probs.npy", test_probs_np)
+
+        print(f"Test: macro_f1={test_metrics['test_macro_f1']:.4f}  "
+              f"accuracy={test_metrics['test_accuracy']:.4f}  n_test={test_metrics['n_test']}")
+
     print(f"Outputs written to: {out_dir}")
 
 

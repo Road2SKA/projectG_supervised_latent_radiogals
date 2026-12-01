@@ -19,7 +19,7 @@
 #   input   {encoder, projection}              x 2
 #   aug     {off, quart_ext_nonoise}           x 2
 #   lr      {1e-1, 1e-3, 1e-5}                 x 3
-#   wd      {0, 1e-4, 1e-3}                    x 3
+#   wd      {0, 1e-2, 1e-1}                    x 3
 #   = 108 configs, seed fixed at 1.
 #
 # Resumable: each config is skipped if its val_metrics.json already exists
@@ -57,7 +57,7 @@ HIDDEN_TAGS=("lin" "h256" "h512-256")
 INPUTS=("encoder" "projection")
 AUGS=("off" "quart_ext_nonoise")
 LRS=("1e-1" "1e-3" "1e-5")
-WDS=("0" "1e-4" "1e-3")
+WDS=("0" "1e-2" "1e-1")
 
 echo "=== grid_heads_seed1 — $(date) ==="
 echo "RUN_DIR:    ${RUN_DIR}"
