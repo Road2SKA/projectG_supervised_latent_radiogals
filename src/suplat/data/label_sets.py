@@ -66,6 +66,13 @@ LABEL_SETS = {
     "morphology_individual":  list(range(5, 16)),
     "environment_individual": list(range(16, 20)),
     "full_individual":        list(range(0, 20)),
+    # paper-defined sets (custom row-filtering not covered by the _pure/
+    # _binary/_individual naming convention above — see their dedicated
+    # branches in apply_label_set()):
+    #   fri_vs_frii:         single-label (CE, argmax); class 0=FRI, 1=FRII.
+    #   initial_multilabel:  multi-label (BCE, sigmoid, threshold 0.5).
+    "fri_vs_frii":            [0, 1],
+    "initial_multilabel":     list(range(0, 5)),
 }
 
 
@@ -136,11 +143,72 @@ def apply_label_set(labels_20: np.ndarray, label_set: str):
         row_mask = labels_20[:, 16:20].sum(axis=1) == 1
     elif label_set == "full_pure":
         row_mask = labels_20[:, :20].sum(axis=1) == 1
+    elif label_set == "fri_vs_frii":
+        # Paper definition: FRI (col 0) XOR FRII (col 1); every other column
+        # (hybrids/spirals/relaxed-doubles/morphology/environment) is ignored
+        # entirely — a source with e.g. both FRI and a 'wings' tag still
+        # counts here as long as exactly one of FRI/FRII is set.
+        fri, frii = labels_20[:, 0].astype(bool), labels_20[:, 1].astype(bool)
+        row_mask  = fri ^ frii
+    elif label_set == "initial_multilabel":
+        # Paper definition: at least one of the 5 initial columns set (not
+        # exactly one, unlike initial_pure) — rows may be multi-hot, the
+        # labels are NOT reduced to a single class.
+        row_mask = labels_20[:, 0:5].sum(axis=1) >= 1
 
     _base      = label_set[:-11] if label_set.endswith('_individual') else label_set
     cols       = LABEL_SETS[_base]
     labels_sub = labels_20[row_mask][:, cols]
     return labels_sub.astype(np.int64), row_mask
+
+
+def is_pure_label_set(label_set: str) -> bool:
+    """True for label sets using single-label multiclass semantics
+    (CrossEntropy + argmax); False for multi-label ones (BCE + sigmoid).
+
+    Equivalent to checking `label_set.endswith('_pure')`, except
+    "fri_vs_frii" is single-label by the paper's definition despite not
+    following that naming convention, so it's special-cased here. Shared by
+    scripts/train_head.py and scripts/train_supervised.py (and mirrors
+    scripts/train_baseline_classifier.py's _is_pure_ls /
+    scripts/run_downstream_mlp_es.py's _is_pure, which predate this shared
+    helper and were not changed to call it, to keep this change scoped).
+    """
+    return label_set.endswith("_pure") or label_set == "fri_vs_frii"
+
+
+def filter_dataset_rows(labels_full: np.ndarray, dataset_idx: np.ndarray,
+                         label_set: str, is_pure: bool, assert_filtered: bool):
+    """Apply apply_label_set()'s row_mask to `dataset_idx` (indices into
+    `labels_full`). Returns (idx_out, y).
+
+    assert_filtered=True: `dataset_idx` is assumed to already be filtered to
+    this label set's rows by the caller (e.g. make_val_split.py's
+    train_sub_idx.npy/val_idx.npy, pre-filtered to initial_pure) — raises if
+    any row doesn't actually pass the filter, rather than silently dropping
+    it. Silently dropping here would desync `dataset_idx` against whatever
+    OTHER array (embedding rows, image rows) the caller already lined up
+    with the unfiltered `dataset_idx`.
+    assert_filtered=False: `dataset_idx` may contain rows that don't pass
+    the filter (e.g. test_idx.npy, which is never pre-filtered, or
+    make_val_split_cv.py's train_sub_idx_f{f}.npy/val_idx_f{f}.npy, which
+    contain ALL labelled sources for that fraction) — actively drops them.
+
+    y: per-row class id (int64), for single-label (is_pure) sets; per-row
+    multi-hot targets (float32), for multi-label sets.
+    """
+    labels_sub, row_mask = apply_label_set(labels_full[dataset_idx], label_set)
+    if assert_filtered:
+        if not row_mask.all():
+            raise ValueError(
+                f"{(~row_mask).sum()}/{len(dataset_idx)} sources are not "
+                f"'{label_set}' — expected the caller to have already "
+                "dropped these.")
+        idx_out = dataset_idx
+    else:
+        idx_out = dataset_idx[row_mask]
+    y = labels_sub.argmax(axis=1) if is_pure else labels_sub.astype(np.float32)
+    return idx_out, y
 
 
 def class_names_for(label_set: str) -> list:

@@ -5,6 +5,7 @@ from .trainer import (
     extract_embeddings_from_loader, extract_raw_embeddings_from_loader,
     vicreg_var_cov_loss, effective_rank,
     byol_loss_weighted,
+    predict_from_logits, target_tensor,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "extract_embeddings_from_loader", "extract_raw_embeddings_from_loader",
     "vicreg_var_cov_loss", "effective_rank",
     "byol_loss_weighted",
+    "predict_from_logits", "target_tensor",
 ]

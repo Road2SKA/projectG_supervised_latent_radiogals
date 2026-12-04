@@ -70,8 +70,15 @@ V2_WEIGHT_DECAYS = [0.0, 1e-4, 1e-3]
 
 
 def _is_pure(label_set: str) -> bool:
-    """Return True only for single-label multiclass sets (CrossEntropy/argmax)."""
-    return label_set.endswith("_pure")
+    """Return True only for single-label multiclass sets (CrossEntropy/argmax).
+
+    "fri_vs_frii" is single-label by the paper's definition but doesn't end
+    in '_pure' (see suplat.data.label_sets.apply_label_set), so it's
+    special-cased here. "initial_multilabel" is correctly multi-label
+    (BCEWithLogitsLoss/sigmoid) already with no special-casing needed, since
+    it likewise doesn't end in '_pure'.
+    """
+    return label_set.endswith("_pure") or label_set == "fri_vs_frii"
 
 
 # ── Metrics ───────────────────────────────────────────────────────────────────

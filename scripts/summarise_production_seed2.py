@@ -1,0 +1,844 @@
+"""
+summarise_production_seed2.py — summarise the seed-2 production test
+results (jobs/sbatch_prod_heads_seed2.sh + jobs/sbatch_prod_supervised_seed2.sh
+output directories, or their _v2 counterparts — see --prod-dir).
+
+CPU only — this just walks directories and reads JSON/writes CSV.
+
+Before writing anything, main() runs check_backbone_consistency() over
+EVERY row found (every model, every task, both inputs -- not just the
+main-output subset): each non-Supervised run's own BYOL backbone
+(config.json's "run_dir") must be pretrained at exactly that run's own
+(sw, f), with no exception. This guards against the bug fixed 2026-12-04
+(see outputs/production_seed2_v2/_invalid_wrong_backbone/README.txt): a
+prod job that read embeddings from a backbone pretrained at a DIFFERENT
+(sw, f) than the run's own, silently -- the classifier-side --f was
+correct, only the embeddings weren't. Hard-exits (reporting every
+mismatch found, not just the first) before writing any output if the
+check fails.
+
+--prod-dir (default "production_seed2") selects which
+$PERSIST_DIR/outputs/<prod-dir>/ tree to summarise — e.g.
+"production_seed2_v2" for jobs/sbatch_prod_heads_seed2_v2.sh +
+jobs/sbatch_prod_supervised_seed2_v2.sh's output (same tree shape, just the
+grids_seed1_v2/ selection instead of grids_seed1_test/'s). Everything below
+is otherwise unchanged by --prod-dir.
+
+Directory layout read (both have the SAME depth: task/X/Y/cross_val_<i>/,
+so one glob covers both):
+  outputs/<prod-dir>/<task>/<model>/<run>/cross_val_<i>/test_metrics.json
+      heads: model in {linear, mlp256, mlp512x256}; run = "sw<sw>_f<f>".
+  outputs/<prod-dir>/<task>/supervised/f<f>/cross_val_<i>/test_metrics.json
+      model == "supervised"; no sw dimension (train_supervised.py has no
+      --run-dir / BYOL-run choice at all).
+Top-level dirs starting with "_" (the _smoke/_smoke_sup smoke-test trees
+from jobs/sbatch_smoke_{head,supervised}_seed2.sh) are explicitly skipped —
+they don't have a cross_val_<i> level anyway (so the glob below structurally
+can't match them), but the check is kept for clarity/robustness in case
+that ever changes.
+
+"f" (and label_set) are read from each run's own config.json rather than
+re-parsed from the directory name — config.json already stores the exact
+value --f was given as, with no float-string-formatting ambiguity. "sw" has
+no equivalent in config.json (it's purely a choice of which BYOL run's
+embeddings to use, external to train_head.py's own config), so it's parsed
+from the "sw<sw>_f<f>" run-directory name via regex; "sw" is None for
+supervised rows.
+
+Beyond what test_metrics.json itself stores (test_macro_f1, test_accuracy),
+this also recomputes, from each run's own test_probs.npy plus the test-set
+targets (re-derived from data/preprocessed/lotss/labels_filtered.npy +
+--splits-dir/test_idx.npy + --label-set, via suplat.data.label_sets, the
+same way scripts/train_head.py / scripts/train_supervised.py themselves
+derived y_test — see _TestTargetCache below): macro precision, macro
+recall, macro ROC-AUC (one-vs-rest) and macro PR-AUC (both computed
+per-class, averaged over classes where the test fold actually has both
+outcomes present), and ECE (15 bins; top-label confidence calibration for
+single-label runs, per-class probability calibration averaged over classes
+for multi-label runs — see _ece()/_compute_extra_test_metrics()). Each
+run's recomputed macro F1 is asserted to match test_metrics.json's own
+test_macro_f1 (tolerance 1e-9) as a consistency check on this
+re-derivation.
+
+Every head (linear/mlp256/mlp512x256) has exactly one --input selected for
+MAIN results in outputs/grids_seed1_v2/selection_main.json
+(scripts/summarise_grid_seed1.py's v2 selection) -- currently ENCODER for
+every head, per the project's SSL convention (classifiers read the
+backbone; the projection head serves only the BYOL training objective).
+outputs/grids_seed1_v2/selection.json (the ORIGINAL per-model-pooled
+selection, which picked projection for linear and MLP2) is left
+unchanged on disk as a record and is no longer read by this script.
+jobs/sbatch_prod_heads_input_seed2_v2.sh and
+jobs/sbatch_prod_heads_encoder_seed2_v2.sh together cover every (task, sw,
+f) cell at each head's encoder config, under sw<sw>_f<f>_input-encoder/ so
+neither ever overwrites the original projection-based runs at the plain
+sw<sw>_f<f>/ path (those stay as the appendix comparison, read only via
+input_comparison.csv below). jobs/sbatch_prod_knn_rf_seed2_v2.sh trains
+KNN/RF (model dirs "knn"/"rf", scripts/train_knn_rf.py) at BOTH inputs the
+same way (no single "selected" one to reuse there). main() therefore
+restricts to {linear, mlp256, mlp512x256, supervised} (MAIN_OUTPUT_MODELS)
+at each head's selected (encoder) input (see _load_selected_inputs()) for
+every output EXCEPT input_comparison.csv, which is the one place KNN/RF and
+both inputs are wanted. write_means_csv()/write_paired_csv() also fold
+"input" into their own grouping keys defensively, so an un-filtered `rows`
+passed in by mistake would error loudly (two 5-fold groups) rather than
+silently average into one 10-fold group.
+
+Writes to outputs/<prod-dir>/summary/:
+  long.csv   — one row per (task, model, sw, f, fold), selected-input rows
+               only: all test metrics, including the recomputed ones above.
+  means.csv  — mean/n_folds per (task, model, sw, f), selected-input rows
+               only, for test macro F1, accuracy, precision, recall,
+               ROC-AUC, PR-AUC and ECE. Exits with an ERROR (not a warning)
+               for any cell whose n_folds != 5.
+  paired.csv — Appendix-B-style corrected paired comparisons (Nadeau &
+               Bengio, 2003 resampled t-test + Benavoli et al., 2017
+               P(Delta>0) reading — see src/suplat/eval/paired_stats.py),
+               for Linear probe / MLP1 / MLP2 on task="wsup"
+               f=1 (initial_pure), selected-input rows only: sw=0.1 vs
+               sw=0, and sw=0.1 vs Supervised. Macro F1 and per-class F1
+               (5 classes) — see write_paired_csv().
+  input_comparison.csv — encoder vs projection, task="wsup" f=1, sw in
+               {0.0, 0.1}, for the 3 head models PLUS KNN/RF, BOTH inputs:
+               per-input mean + 68% interval over folds (7 metrics) plus
+               the Appendix-B paired comparison (projection vs encoder,
+               Macro F1) — see write_input_comparison_csv().
+  table_seed2_selected.tex — one row per (model, sw) for the initial_pure
+               label set at f=1, sw in {0, 0.05, 0.1} (Supervised: one row,
+               no sw dimension), selected-input rows only — see
+               write_table_seed2_selected().
+"""
+
+import argparse
+import csv
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+from sklearn.metrics import (
+    average_precision_score, f1_score, precision_score, recall_score, roc_auc_score,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from suplat.data.label_sets import filter_dataset_rows, is_pure_label_set
+from suplat.display_names import DISPLAY_NAMES
+from suplat.eval.paired_stats import paired_comparison
+
+DEFAULT_DATA_DIR = Path("/users/mbredber/p3_SUPLAT/data/preprocessed/lotss")
+N_ECE_BINS = 15
+F1_ASSERT_TOLERANCE = 1e-9
+
+
+class _TestTargetCache:
+    """Lazily derives, per (fold, label_set), the filtered test-set targets
+    y_test -- aligned 1:1 with that run's test_probs.npy row order, since
+    scripts/train_head.py / scripts/train_supervised.py both build
+    X_test/test_probs_np by indexing in test_idx's filtered order (never
+    positionally). Memoised because every (task, model, sw, f) combination
+    sharing a fold and --label-set reads the exact same test_idx.npy.
+
+    outputs/<prod-dir>/ is always the seed-2 production tree (see
+    jobs/sbatch_prod_{heads,supervised}_seed2{,_v2}.sh), so --splits-dir is
+    always outputs/data_splits/2/cross_val_<fold>/ -- never seed-1's.
+    """
+
+    def __init__(self, persist_dir, data_dir=DEFAULT_DATA_DIR):
+        self._persist_dir = persist_dir
+        self._labels_full = np.load(data_dir / "labels_filtered.npy")
+        self._cache = {}
+
+    def get(self, fold, label_set):
+        key = (fold, label_set)
+        if key not in self._cache:
+            splits_dir = self._persist_dir / "outputs" / "data_splits" / "2" / f"cross_val_{fold}"
+            test_idx_raw = np.load(splits_dir / "test_idx.npy")
+            is_pure = is_pure_label_set(label_set)
+            _, y_test = filter_dataset_rows(
+                self._labels_full, test_idx_raw, label_set, is_pure, assert_filtered=False)
+            self._cache[key] = (y_test, is_pure)
+        return self._cache[key]
+
+
+def _ece(confidences, corrects, n_bins=N_ECE_BINS):
+    """Expected Calibration Error: equal-width [0, 1] bins on `confidences`;
+    per-bin |mean(corrects) - mean(confidences)|, weighted by bin occupancy.
+    `corrects` is 1/0 -- "predicted class was right" for top-label ECE, or
+    "class is actually present" for per-class probability calibration (both
+    reduce to the same reliability-curve definition)."""
+    bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
+    n = len(confidences)
+    ece = 0.0
+    for lo, hi in zip(bin_edges[:-1], bin_edges[1:]):
+        in_bin = (confidences > lo) & (confidences <= hi) if lo > 0 else \
+            (confidences >= lo) & (confidences <= hi)
+        if not in_bin.any():
+            continue
+        ece += (in_bin.sum() / n) * abs(corrects[in_bin].mean() - confidences[in_bin].mean())
+    return float(ece)
+
+
+def _macro_binary_metric(y_target, probs, metric_fn, n_classes):
+    """Per-class binary `metric_fn(y_true_col, score_col)` (ROC-AUC or
+    PR-AUC), averaged over classes where the test fold has both outcomes
+    present for that class -- undefined classes (common for rare classes in
+    a 5-fold-split test set) are skipped rather than erroring. NaN if every
+    class is undefined."""
+    scores = []
+    for c in range(n_classes):
+        y_col = y_target[:, c]
+        if len(np.unique(y_col)) < 2:
+            continue
+        scores.append(metric_fn(y_col, probs[:, c]))
+    return float(np.mean(scores)) if scores else float("nan")
+
+
+def _compute_extra_test_metrics(y_test, is_pure, n_classes, probs, stored_f1, context):
+    """Recomputes macro precision/recall/ROC-AUC/PR-AUC/ECE from `probs`
+    (test_probs.npy) and `y_test` (see _TestTargetCache). Asserts the
+    macro F1 recomputed here with the IDENTICAL call used by
+    scripts/train_head.py / scripts/train_supervised.py to produce
+    test_metrics.json's own test_macro_f1 (same average='macro',
+    zero_division=0, no explicit `labels=`) matches `stored_f1` within
+    F1_ASSERT_TOLERANCE -- a consistency check on the y_test re-derivation,
+    not a tolerance for genuine disagreement."""
+    if is_pure:
+        preds = probs.argmax(axis=1)
+        y_target = np.eye(n_classes, dtype=np.float32)[y_test]
+        confidences = probs.max(axis=1)
+        corrects = (preds == y_test).astype(np.float64)
+        ece = _ece(confidences, corrects)
+    else:
+        preds = (probs >= 0.5).astype(np.float32)
+        y_target = y_test
+        ece = float(np.mean([
+            _ece(probs[:, c], y_target[:, c].astype(np.float64)) for c in range(n_classes)
+        ]))
+
+    recomputed_f1 = f1_score(y_test, preds, average="macro", zero_division=0)
+    if abs(recomputed_f1 - stored_f1) > F1_ASSERT_TOLERANCE:
+        raise AssertionError(
+            f"{context}: recomputed macro F1 ({recomputed_f1!r}) != stored "
+            f"test_macro_f1 ({stored_f1!r}) beyond tolerance {F1_ASSERT_TOLERANCE}")
+
+    # Per-class F1, recomputed from probs/y_test here (not read back from
+    # test_metrics.json's own test_f1_per_class) -- used by the Appendix-B
+    # paired comparisons below, which need per-fold per-class F1 values
+    # derived straight from test_probs.npy, matching
+    # notebooks/classification.ipynb's _s54_per_class_folds().
+    f1_per_class_recomputed = f1_score(
+        y_test, preds, average=None, zero_division=0, labels=list(range(n_classes))
+    ).tolist()
+
+    return {
+        "test_precision": float(precision_score(y_test, preds, average="macro", zero_division=0)),
+        "test_recall": float(recall_score(y_test, preds, average="macro", zero_division=0)),
+        "test_roc_auc": _macro_binary_metric(y_target, probs, roc_auc_score, n_classes),
+        "test_pr_auc": _macro_binary_metric(y_target, probs, average_precision_score, n_classes),
+        "test_ece": ece,
+        "f1_per_class_recomputed": f1_per_class_recomputed,
+    }
+
+
+_SELECTED_INPUT_JSON_KEY = {"linear": "linear head", "mlp256": "MLP 256", "mlp512x256": "MLP 512x256"}
+
+
+def _load_selected_inputs(persist_dir):
+    """{"linear": "encoder", "mlp256": "encoder", "mlp512x256": "encoder"}
+    -- the --input selected per head in
+    outputs/grids_seed1_v2/selection_main.json (scripts/summarise_grid_seed1.py's
+    v2 selection, encoder-for-every-head policy -- see that script's "3c.
+    selection_main.json" step). NOT outputs/grids_seed1_v2/selection.json:
+    that file is left unchanged on disk as a record of the original
+    per-model-pooled selection (which picked projection for linear and MLP
+    (512, 256)), but every "main results" output here now reads
+    selection_main.json instead, per the encoder-for-all-heads decision.
+    Every output except input_comparison.csv must use ONLY this input per
+    head -- see module docstring and main()."""
+    sel_path = persist_dir / "outputs" / "grids_seed1_v2" / "selection_main.json"
+    with open(sel_path) as f:
+        sel = json.load(f)
+    return {dir_name: sel[json_key]["selected"]["input"]
+            for dir_name, json_key in _SELECTED_INPUT_JSON_KEY.items()}
+
+
+def load_rows(prod_root, persist_dir):
+    """One dict per test_metrics.json found (outside _*/ smoke trees)."""
+    target_cache = _TestTargetCache(persist_dir)
+    rows = []
+    for test_metrics_path in sorted(prod_root.glob("*/*/*/cross_val_*/test_metrics.json")):
+        fold_dir = test_metrics_path.parent     # cross_val_<i>
+        y_dir = fold_dir.parent                 # "sw<sw>_f<f>" (heads) or "f<f>" (supervised)
+        model_dir = y_dir.parent                # "linear" / "mlp256" / "mlp512x256" / "supervised"
+        task_dir = model_dir.parent              # "wsup" / "fractions" / "fri_vs_frii" / "multilabel"
+        if task_dir.name.startswith("_"):
+            continue  # smoke-test trees — see module docstring
+
+        with open(test_metrics_path) as f:
+            test_metrics = json.load(f)
+        config_path = fold_dir / "config.json"
+        config = json.load(open(config_path)) if config_path.exists() else {}
+
+        model = model_dir.name
+        if model == "supervised":
+            sw = None
+        else:
+            m = re.match(r"^sw([\d.]+)_f", y_dir.name)
+            sw = float(m.group(1)) if m else None
+
+        fold = int(fold_dir.name.removeprefix("cross_val_"))
+        label_set = config.get("label_set")
+        class_names = test_metrics.get("class_names")
+        probs = np.load(fold_dir / "test_probs.npy")
+        y_test, is_pure = target_cache.get(fold, label_set)
+        extra = _compute_extra_test_metrics(
+            y_test, is_pure, len(class_names), probs, test_metrics.get("test_macro_f1"),
+            context=str(fold_dir))
+
+        rows.append({
+            "task": task_dir.name,
+            "model": model,
+            "sw": sw,
+            "f": config.get("f"),
+            "fold": fold,
+            "label_set": label_set,
+            "input": config.get("input"),
+            "run_dir": config.get("run_dir"),  # None for Supervised (no BYOL backbone at all)
+            "test_macro_f1": test_metrics.get("test_macro_f1"),
+            "test_accuracy": test_metrics.get("test_accuracy"),
+            **extra,
+            "n_test": test_metrics.get("n_test"),
+            "test_f1_per_class": test_metrics.get("test_f1_per_class"),
+            "class_names": class_names,
+        })
+    return rows
+
+
+_BACKBONE_NAME_RE = re.compile(r"_sw([\d.]+)_f([\d.]+)$")
+
+
+def check_backbone_consistency(rows):
+    """Guard against the class of bug fixed on 2026-12-04 (see
+    outputs/production_seed2_v2/_invalid_wrong_backbone/README.txt): a prod
+    job silently reading embeddings from the WRONG BYOL backbone -- one
+    pretrained at a different (sw, f) than the row's own (sw, f) --
+    producing a run whose classifier-side --f is correct but whose
+    embeddings are not. Runs with no backbone at all (Supervised, which
+    has no --run-dir / BYOL embeddings involved) are skipped entirely.
+
+    For every other row, parses (sw, f) back out of its "run_dir" config
+    value (".../pd128_..._sw<sw>_f<f>/data_seed_<d>/training_seed_<t>/
+    cross_val_<k>", written by scripts/train_head.py and
+    scripts/train_knn_rf.py) and asserts BOTH backbone sw == row sw and
+    backbone f == row f, UNCONDITIONALLY -- no task- or sw-based
+    exception. This is deliberately stricter than "backbone f == 1 is
+    always fine for wsup/fri_vs_frii/multilabel, since those tasks always
+    train the classifier at f=1 too": that reasoning is still correct (and
+    is why no currently-correct wsup/fri_vs_frii/multilabel row ever trips
+    this check -- their row "f" is always 1.0, matching a correct
+    f=1-pretrained backbone exactly), but phrasing it as an explicit
+    exception would have reopened the exact hole this check exists to
+    close if anyone naively widened it to "f == 1 is always fine
+    regardless of task": empirically, the correct backbone for
+    task=="fractions" cells is ALWAYS f-matched regardless of sw,
+    confirmed by mlp256's own (correct) sw=0.0 fractions runs, every one
+    of which uses a backbone pretrained at that same f, never reusing the
+    f=1 one. A naive "backbone f==1 is fine at sw==0" exception would
+    silently mask exactly that bug (and, when first considered, would
+    have: 40 additional mismatched runs at sw=0.0 were found this way,
+    beyond the 80 already known at sw in {0.05, 0.1} -- see the
+    quarantine README).
+
+    Returns the list of (row, reason) mismatches found (empty if none).
+    Never raises itself -- callers decide what to do with a non-empty list
+    (main() hard-exits)."""
+    problems = []
+    for r in rows:
+        run_dir = r.get("run_dir")
+        if run_dir is None:
+            continue  # Supervised -- no backbone to check
+        backbone_name = Path(run_dir).parent.parent.parent.name
+        m = _BACKBONE_NAME_RE.search(backbone_name)
+        if not m:
+            problems.append((r, f"could not parse (sw, f) out of backbone dir name {backbone_name!r}"))
+            continue
+        backbone_sw, backbone_f = float(m.group(1)), float(m.group(2))
+
+        if backbone_sw != r["sw"]:
+            problems.append((r, f"backbone sw={backbone_sw!r} != run sw={r['sw']!r}"))
+        elif backbone_f != r["f"]:
+            problems.append((r, f"backbone f={backbone_f!r} != run f={r['f']!r}"))
+    return problems
+
+
+def _sort_key(task, model, sw, f):
+    """None-safe sort key: sw/f can be None (supervised has no sw; f could
+    in principle be missing from a malformed config.json) — None sorts first."""
+    return (task, model, sw if sw is not None else -1.0, f if f is not None else -1.0)
+
+
+# ── 1. long.csv — one row per (task, model, sw, f, fold) ────────────────────
+def write_long_csv(rows, path):
+    fieldnames = ["task", "model", "sw", "f", "fold", "label_set", "input", "run_dir",
+                  "test_macro_f1", "test_accuracy", "test_precision", "test_recall",
+                  "test_roc_auc", "test_pr_auc", "test_ece", "n_test",
+                  "test_f1_per_class", "f1_per_class_recomputed", "class_names"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in sorted(rows, key=lambda r: _sort_key(r["task"], r["model"], r["sw"], r["f"]) + (r["fold"],)):
+            out = dict(r)
+            out["test_f1_per_class"] = json.dumps(out["test_f1_per_class"])
+            out["f1_per_class_recomputed"] = json.dumps(out["f1_per_class_recomputed"])
+            out["class_names"] = json.dumps(out["class_names"])
+            writer.writerow(out)
+
+
+# Metrics means.csv/long.csv both report mean±std for, across the 5 folds.
+MEAN_STD_METRICS = ["test_macro_f1", "test_accuracy", "test_precision", "test_recall",
+                    "test_roc_auc", "test_pr_auc", "test_ece"]
+
+
+# ── 2. means.csv — mean/std/n_folds per (task, model, sw, f) ────────────────
+def write_means_csv(rows, path):
+    """Returns the written rows (also reused by write_table_seed2_selected()).
+
+    `rows` is expected to already be restricted to each head's selected
+    input (see main()/_load_selected_inputs()) -- "input" is still folded
+    into the grouping key here too, defensively, so that if an un-filtered
+    `rows` with both inputs were ever passed in by mistake, each input would
+    form its own 5-row group (triggering the n_folds!=5 error below) instead
+    of silently merging into one 10-row group."""
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r["task"], r["model"], r["sw"], r["f"], r.get("input"))].append(r)
+
+    out_rows = []
+    for (task, model, sw, f, input_), grp in sorted(
+            groups.items(), key=lambda kv: _sort_key(*kv[0][:4]) + (kv[0][4] or "",)):
+        n_folds = len(grp)
+        if n_folds != 5:
+            sys.exit(f"ERROR: task={task} model={model} sw={sw} f={f} input={input_} "
+                      f"has n_folds={n_folds} (expected exactly 5) -- refusing to write "
+                      "means.csv with an incomplete or ambiguous (duplicated-input) group.")
+        out_row = {"task": task, "model": model, "sw": sw, "f": f, "n_folds": n_folds}
+        for metric in MEAN_STD_METRICS:
+            # roc_auc/pr_auc can be NaN for a fold (no class had both outcomes
+            # present in that fold's test set) -- nanmean/nanstd skip those,
+            # warning only if EVERY fold in the group is NaN for this metric.
+            vals = np.array([r[metric] for r in grp], dtype=np.float64)
+            n_valid = int(np.sum(~np.isnan(vals)))
+            if n_valid == 0:
+                print(f"WARNING: task={task} model={model} sw={sw} f={f} "
+                      f"has no valid folds for {metric} (all NaN)")
+                out_row[f"{metric}_mean"] = float("nan")
+                out_row[f"{metric}_std"] = float("nan")
+                continue
+            if n_valid < n_folds:
+                print(f"WARNING: task={task} model={model} sw={sw} f={f} "
+                      f"{metric} is NaN on {n_folds - n_valid}/{n_folds} folds")
+            out_row[f"{metric}_mean"] = float(np.nanmean(vals))
+            out_row[f"{metric}_std"] = float(np.nanstd(vals, ddof=1)) if n_valid > 1 else float("nan")
+        out_rows.append(out_row)
+
+    fieldnames = ["task", "model", "sw", "f", "n_folds"]
+    for metric in MEAN_STD_METRICS:
+        fieldnames += [f"{metric}_mean", f"{metric}_std"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(out_rows)
+    return out_rows
+
+
+# ── 3. paired.csv — Appendix-B corrected paired comparisons ────────────────
+# Same statistics as notebooks/classification.ipynb's "4.4 Paired
+# Significance Tests" cell (id "s54codecell01") -- the Nadeau & Bengio
+# (2003) corrected resampled t-test, with the Benavoli et al. (2017)
+# one-sided P(Delta>0) reading -- factored out into
+# src/suplat/eval/paired_stats.paired_comparison() (see
+# scripts/sanity_check_paired_stats.py for a reproduction check against the
+# notebook's own Fig. B.1 numbers). Comparisons: task="wsup", f=1
+# (initial_pure), for each of Linear probe / MLP1 / MLP2:
+#   - sw=0.1 vs sw=0 (both from task="wsup");
+#   - sw=0.1 vs Supervised (Supervised has no sw -- its f=1 cell comes from
+#     task="fractions", same as write_table_seed2_selected() uses; see that
+#     function's docstring for why "fractions" rather than "wsup").
+# Metrics: Macro F1 and per-class F1 (5 classes) -- both from
+# f1_per_class_recomputed/test_macro_f1 (recomputed directly from
+# test_probs.npy by _compute_extra_test_metrics(), not re-read from
+# test_metrics.json). 3 models x 2 comparisons x 6 metrics = 36 rows.
+PAIRED_MODELS = ["linear", "mlp256", "mlp512x256"]
+
+
+def _mean_n_train_test(persist_dir, n_folds=5):
+    """Mean, over the data_seed=2 CV folds, of the RAW (unfiltered,
+    un-fractioned) train_idx.npy/test_idx.npy sizes -- same files and
+    convention as notebooks/classification.ipynb's "_s54_n_train"/
+    "_s54_n_test" cell, which feeds the Nadeau & Bengio correction term."""
+    n_train, n_test = [], []
+    for k in range(n_folds):
+        split_dir = persist_dir / "outputs" / "data_splits" / "2" / f"cross_val_{k}"
+        n_train.append(len(np.load(split_dir / "train_idx.npy")))
+        n_test.append(len(np.load(split_dir / "test_idx.npy")))
+    return float(np.mean(n_train)), float(np.mean(n_test))
+
+
+def _ordered_fold_metrics(cell_rows, n_folds=5):
+    """cell_rows: the long.csv row dicts for one (task, model, sw, f) cell
+    (ideally one per fold). Returns a list of n_folds {metric_name: value}
+    dicts in fold order (0..n_folds-1) -- "Macro F1" plus "F1 (<class>)" per
+    class -- or None if the cell doesn't have exactly folds 0..n_folds-1."""
+    by_fold = {r["fold"]: r for r in cell_rows}
+    if sorted(by_fold) != list(range(n_folds)):
+        return None
+    out = []
+    for fold in range(n_folds):
+        r = by_fold[fold]
+        vals = {"Macro F1": r["test_macro_f1"]}
+        for i, cname in enumerate(r["class_names"]):
+            vals[f"F1 ({cname})"] = r["f1_per_class_recomputed"][i]
+        out.append(vals)
+    return out
+
+
+def write_paired_csv(rows, persist_dir, path):
+    """`rows` is expected to already be restricted to each head's selected
+    input (see main()/_load_selected_inputs()) -- "input" is still folded
+    into the grouping key here too, defensively (see write_means_csv())."""
+    n_train_mean, n_test_mean = _mean_n_train_test(persist_dir)
+    selected_inputs = _load_selected_inputs(persist_dir)
+
+    by_cell = defaultdict(list)
+    for r in rows:
+        by_cell[(r["task"], r["model"], r["sw"], r["f"], r.get("input"))].append(r)
+
+    out_rows = []
+
+    def _add(rows_a, rows_b, comparison):
+        vals_a = _ordered_fold_metrics(rows_a)
+        vals_b = _ordered_fold_metrics(rows_b)
+        if vals_a is None or vals_b is None:
+            print(f"WARNING: {comparison}: skipped — incomplete fold data "
+                  f"({len(rows_a)} vs {len(rows_b)} rows found, need 5 each)")
+            return
+        for metric in vals_a[0]:
+            diffs = np.array([vals_a[k][metric] - vals_b[k][metric] for k in range(5)])
+            out_rows.append(paired_comparison(diffs, n_train_mean, n_test_mean, comparison, metric))
+
+    for model in PAIRED_MODELS:
+        input_ = selected_inputs[model]
+        rows_sw01 = by_cell.get(("wsup", model, 0.1, 1.0, input_), [])
+        rows_sw00 = by_cell.get(("wsup", model, 0.0, 1.0, input_), [])
+        rows_sup  = by_cell.get(("fractions", "supervised", None, 1.0, None), [])
+        _add(rows_sw01, rows_sw00, f"{MODEL_DISPLAY[model]}: w_sup=0.1 vs w_sup=0")
+        _add(rows_sw01, rows_sup,  f"{MODEL_DISPLAY[model]} (w_sup=0.1) vs Supervised")
+
+    fieldnames = ["comparison", "metric", "mean_diff", "ci_lo", "ci_hi", "n_pos",
+                  "p_pos", "diffs", "p_uncorrected", "std_diff", "se_corr", "t", "p", "df"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in out_rows:
+            out = dict(row)
+            out["diffs"] = json.dumps(out["diffs"].tolist())
+            writer.writerow(out)
+    return out_rows
+
+
+# ── 4. table_seed2_selected.tex ─────────────────────────────────────────────
+# Model dir names (as read from the <prod-dir>/<task>/<model>/ path) to the
+# display name used in the Model column -- src/suplat/display_names.py's
+# DISPLAY_NAMES, shared with scripts/summarise_grid_seed1.py/
+# scripts/plot_forest_seed2.py/scripts/plot_encoder_vs_projection.py so a
+# label change there (e.g. "MLP1"/"MLP2") propagates everywhere at once.
+# DISPLAY_NAMES itself has knn/rf entries too, but MODEL_ORDER below (not
+# MODEL_DISPLAY's key set) is what scopes table_seed2_selected.tex (and
+# means.csv/paired.csv/long.csv, via main()'s MAIN_OUTPUT_MODELS allowlist)
+# to exactly these 4 models -- KNN/RF only ever appear in
+# input_comparison.csv (INPUT_COMPARISON_MODELS below) and the
+# encoder-vs-projection dumbbell plot that reads it.
+MODEL_DISPLAY = DISPLAY_NAMES
+MODEL_ORDER = ["linear", "mlp256", "mlp512x256", "supervised"]
+SW_VALUES = [0.0, 0.05, 0.1]
+TABLE_METRICS = [
+    ("test_accuracy", "Accuracy", "max"),
+    ("test_macro_f1", "F1", "max"),
+    ("test_precision", "Precision", "max"),
+    ("test_recall", "Recall", "max"),
+    ("test_roc_auc", "ROC-AUC", "max"),
+    ("test_pr_auc", "PR-AUC", "max"),
+    ("test_ece", "ECE", "min"),
+]
+
+
+# ── 5. input_comparison.csv -- encoder vs projection, Fig. C.1's data ───────
+# task="wsup", f=1 (initial_pure), sw in {0.0, 0.1}, for the 3 head models
+# (not Supervised -- it has no --input axis). Two row kinds (same file,
+# discriminated by "row_type", since csv needs one fixed column set):
+#   "per_input": mean + 68% percentile interval (p16/p84) over folds, one
+#                row per (model, sw, input, metric) -- fold_interval()'s
+#                convention, matching notebooks/classification.ipynb's
+#                shared fold_interval()/_ci68() helper (same formula,
+#                reimplemented here rather than imported from the notebook).
+#   "paired":    Appendix-B corrected paired comparison (projection vs
+#                encoder, Macro F1 only -- see src/suplat/eval/paired_stats.py,
+#                same machinery as write_paired_csv() above), one row per
+#                (model, sw).
+INPUT_COMPARISON_MODELS = ["linear", "mlp256", "mlp512x256", "knn", "rf"]
+INPUT_VALUES = ["encoder", "projection"]
+INPUT_COMPARISON_SW = [0.0, 0.1]
+
+
+def _fold_interval(values):
+    """Mean + 68% percentile interval (p16, p84) across fold values -- same
+    convention as notebooks/classification.ipynb's shared fold_interval():
+    falls back to (mean-std, mean+std) when fewer than 2 values are
+    available. Returns (mean, lo, hi)."""
+    arr = np.asarray(values, dtype=float)
+    mean = float(np.mean(arr))
+    if len(arr) < 2:
+        s = float(np.std(arr))
+        return mean, mean - s, mean + s
+    return mean, float(np.percentile(arr, 16)), float(np.percentile(arr, 84))
+
+
+def _ordered_single_metric(cell_rows, metric, n_folds=5):
+    """cell_rows: the long.csv row dicts for one (model, sw, input) cell.
+    Returns a list of `metric` values in fold order (0..n_folds-1), or None
+    if the cell doesn't have exactly folds 0..n_folds-1."""
+    by_fold = {r["fold"]: r for r in cell_rows}
+    if sorted(by_fold) != list(range(n_folds)):
+        return None
+    return [by_fold[fold][metric] for fold in range(n_folds)]
+
+
+def write_input_comparison_csv(rows, persist_dir, path):
+    n_train_mean, n_test_mean = _mean_n_train_test(persist_dir)
+
+    by_cell = defaultdict(list)
+    for r in rows:
+        if (r["task"] == "wsup" and r["f"] == 1.0
+                and r["model"] in INPUT_COMPARISON_MODELS
+                and r["sw"] in INPUT_COMPARISON_SW
+                and r.get("input") in INPUT_VALUES):
+            by_cell[(r["model"], r["sw"], r["input"])].append(r)
+
+    out_rows = []
+
+    # ── per-input mean + 68% interval, 7 metrics ────────────────────────────
+    for model in INPUT_COMPARISON_MODELS:
+        for sw in INPUT_COMPARISON_SW:
+            for input_value in INPUT_VALUES:
+                cell_rows = by_cell.get((model, sw, input_value), [])
+                if not cell_rows:
+                    print(f"WARNING: no rows for model={model} sw={sw} input={input_value} "
+                          "-- skipping from input_comparison.csv")
+                    continue
+                if len(cell_rows) != 5:
+                    print(f"WARNING: model={model} sw={sw} input={input_value} has "
+                          f"n_folds={len(cell_rows)} (expected 5)")
+                for metric in MEAN_STD_METRICS:
+                    vals = np.array([r[metric] for r in cell_rows], dtype=np.float64)
+                    vals = vals[~np.isnan(vals)]
+                    if len(vals) == 0:
+                        continue
+                    mean, lo, hi = _fold_interval(vals)
+                    out_rows.append({
+                        "row_type": "per_input", "model": model, "sw": sw,
+                        "input": input_value, "metric": metric,
+                        "mean": mean, "lo": lo, "hi": hi, "n_folds": len(vals),
+                    })
+
+    # ── paired stats: projection vs encoder, Macro F1, per (model, sw) ──────
+    for model in INPUT_COMPARISON_MODELS:
+        for sw in INPUT_COMPARISON_SW:
+            vals_proj = _ordered_single_metric(by_cell.get((model, sw, "projection"), []),
+                                                "test_macro_f1")
+            vals_enc = _ordered_single_metric(by_cell.get((model, sw, "encoder"), []),
+                                               "test_macro_f1")
+            comparison = f"{MODEL_DISPLAY[model]} (sw={sw:g}): projection vs encoder"
+            if vals_proj is None or vals_enc is None:
+                print(f"WARNING: {comparison}: skipped -- incomplete fold data")
+                continue
+            diffs = np.array(vals_proj) - np.array(vals_enc)
+            paired_row = paired_comparison(diffs, n_train_mean, n_test_mean,
+                                            comparison, "Macro F1")
+            paired_row["diffs"] = json.dumps(paired_row["diffs"].tolist())
+            out_rows.append({"row_type": "paired", "model": model, "sw": sw, **paired_row})
+
+    fieldnames = ["row_type", "model", "sw", "input", "metric", "mean", "lo", "hi", "n_folds",
+                  "comparison", "mean_diff", "ci_lo", "ci_hi", "n_pos", "p_pos", "diffs",
+                  "p_uncorrected", "std_diff", "se_corr", "t", "p", "df"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in out_rows:
+            writer.writerow({fn: row.get(fn, "") for fn in fieldnames})
+    return out_rows
+
+
+def write_table_seed2_selected(means_rows, path):
+    """One row per (model, sw): heads (linear/mlp256/mlp512x256) at
+    task="wsup" (the dedicated sw-sweep task -- f=1, label_set=initial_pure
+    for its whole sw range, so filtering it to sw in SW_VALUES is equivalent
+    to also filtering on f/label_set), one row per sw in SW_VALUES; and
+    Supervised (no sw dimension) at task="fractions", f=1 (its own f=1 cell
+    -- the only task producing a Supervised/initial_pure/f=1 row), one row
+    total. task="fractions" ALSO has f=1/sw in SW_VALUES cells for the head
+    models (same hyperparameters/BYOL run as "wsup", just duplicated under a
+    different task name by jobs/sbatch_prod_heads_seed2{,_v2}.sh) -- using
+    "wsup" exclusively for heads avoids double-counting those as distinct
+    rows. Best value per metric column across ALL rows is bolded (lowest for
+    ECE, highest otherwise)."""
+    by_key = {(r["model"], r["sw"], r["f"]): r for r in means_rows if r["task"] == "wsup"}
+    sup_rows = [r for r in means_rows
+                if r["task"] == "fractions" and r["model"] == "supervised" and r["f"] == 1]
+    if len(sup_rows) != 1:
+        print(f"WARNING: expected exactly 1 Supervised f=1 row for table_seed2_selected.tex, "
+              f"found {len(sup_rows)}")
+
+    table_rows = []  # (model, sw_or_None, means_row)
+    for model in MODEL_ORDER:
+        if model == "supervised":
+            if sup_rows:
+                table_rows.append((model, None, sup_rows[0]))
+            continue
+        for sw in SW_VALUES:
+            r = by_key.get((model, sw, 1))
+            if r is None:
+                print(f"WARNING: no task=wsup row for model={model} sw={sw} f=1 "
+                      "-- skipping from table_seed2_selected.tex")
+                continue
+            table_rows.append((model, sw, r))
+
+    best_idx = {}
+    for metric, _, direction in TABLE_METRICS:
+        vals = [r[f"{metric}_mean"] for _, _, r in table_rows]
+        finite = [(i, v) for i, v in enumerate(vals) if not np.isnan(v)]
+        if finite:
+            best_idx[metric] = (max if direction == "max" else min)(finite, key=lambda iv: iv[1])[0]
+
+    lines = [
+        r"\begin{table*}",
+        r"  \centering",
+        r"\caption{Seed-2 test-set performance (5-fold cross-validation) of the "
+        r"selected seed-1 v2 configuration for each model, on the initial\_pure "
+        r"label set at $f=1$. Head models (Linear probe, MLP~(256), MLP~(512, "
+        r"256)) are shown at warm-start weight $w_{\rm sup} \in \{0, 0.05, 0.1\}$; "
+        r"the Supervised classifier has no $w_{\rm sup}$ dimension. Values are "
+        r"mean~$\pm$~std across the 5 folds; the best value per column is in "
+        r"bold (lowest for ECE).}"
+        "\n" r"\label{tab:seed2_selected}",
+        r"  \begin{tabular}{llccccccc}",
+        r"    \toprule",
+        r"    Model & $w_{\rm sup}$ & Accuracy & F1 & Precision & Recall & "
+        r"ROC-AUC & PR-AUC & ECE \\",
+        r"    \midrule",
+    ]
+    for i, (model, sw, r) in enumerate(table_rows):
+        sw_cell = f"{sw:g}" if sw is not None else "--"
+        cells = []
+        for metric, _, _ in TABLE_METRICS:
+            cell = f"{r[f'{metric}_mean']:.3f} $\\pm$ {r[f'{metric}_std']:.3f}"
+            if best_idx.get(metric) == i:
+                cell = rf"\textbf{{{cell}}}"
+            cells.append(cell)
+        lines.append(f"    {MODEL_DISPLAY[model]} & {sw_cell} & " + " & ".join(cells) + r" \\")
+    lines += [
+        r"    \bottomrule",
+        r"  \end{tabular}",
+        r"\end{table*}",
+    ]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prod-dir", default="production_seed2",
+                     help="Name of the $PERSIST_DIR/outputs/ subdirectory to "
+                          "summarise, e.g. 'production_seed2_v2'.")
+    args = ap.parse_args()
+
+    persist_dir = os.environ.get("PERSIST_DIR")
+    if not persist_dir:
+        sys.exit("ERROR: PERSIST_DIR environment variable is not set.")
+    persist_dir = Path(persist_dir)
+    prod_root = persist_dir / "outputs" / args.prod_dir
+    summary_dir = prod_root / "summary"
+    summary_dir.mkdir(parents=True, exist_ok=True)
+
+    rows = load_rows(prod_root, persist_dir)
+    if not rows:
+        sys.exit(f"ERROR: no test_metrics.json found under {prod_root} "
+                  "(outside _smoke*/ dirs).")
+    print(f"Found {len(rows)} (task, model, sw, f, fold) result rows.")
+
+    # Backbone/(task, sw, f) consistency check -- over the FULL, unfiltered
+    # `rows` (every model including knn/rf, every task, both inputs), not
+    # just the main-output subset -- see check_backbone_consistency()'s
+    # docstring for what this catches and why.
+    backbone_problems = check_backbone_consistency(rows)
+    if backbone_problems:
+        print(f"\nERROR: {len(backbone_problems)} run(s) have a backbone/(task, sw, f) mismatch:")
+        for r, reason in backbone_problems:
+            print(f"  [{r['task']}/{r['model']}/sw={r['sw']}/f={r['f']}/fold={r['fold']}/"
+                  f"input={r['input']}] {reason}  (run_dir={r['run_dir']})")
+        sys.exit(f"\n{len(backbone_problems)} backbone mismatch(es) found -- fix or quarantine "
+                  "these runs before summarising (see outputs/production_seed2_v2/"
+                  "_invalid_wrong_backbone/README.txt for the first instance of this bug).")
+    print("Backbone/(task, sw, f) consistency check passed for all rows.")
+
+    # Every output except input_comparison.csv must use ONLY each head's
+    # selected (encoder) input (outputs/grids_seed1_v2/selection_main.json).
+    # Each head's NON-selected (appendix, projection) input lives at a
+    # DIFFERENT path depending on the head: for mlp256 (whose old main
+    # selection was already encoder) it's the sw<sw>_f<f>_input-projection/
+    # runs from jobs/sbatch_prod_heads_input_seed2_v2.sh; for linear/
+    # mlp512x256 (old main selection: projection) it's the PLAIN
+    # sw<sw>_f<f>/ path itself -- their encoder (now-main) runs are the
+    # ones under sw<sw>_f<f>_input-encoder/, from
+    # jobs/sbatch_prod_heads_input_seed2_v2.sh +
+    # jobs/sbatch_prod_heads_encoder_seed2_v2.sh. Either way, the filter
+    # below (via "input" read from each run's own config.json, not the
+    # directory suffix) keeps the appendix-input runs out of means.csv/
+    # paired.csv/table_seed2_selected.tex (and the figures reading them).
+    # KNN/RF
+    # (jobs/sbatch_prod_knn_rf_seed2_v2.sh, both inputs, no single "selected"
+    # one ever reused here) are excluded from these same outputs entirely --
+    # a plain model-name allowlist, not an input filter -- so means.csv/
+    # paired.csv/long.csv/table_seed2_selected.tex stay exactly scoped to
+    # the three heads and Supervised, unchanged by the KNN/RF addition.
+    # input_comparison.csv is the one place KNN/RF (and both inputs) are
+    # wanted -- it reads the full, unfiltered `rows` below.
+    MAIN_OUTPUT_MODELS = {"linear", "mlp256", "mlp512x256", "supervised"}
+    selected_inputs = _load_selected_inputs(persist_dir)
+    main_rows = [r for r in rows
+                 if r["model"] in MAIN_OUTPUT_MODELS
+                 and (r["model"] not in selected_inputs
+                      or r.get("input") == selected_inputs[r["model"]])]
+    print(f"Restricting to {sorted(MAIN_OUTPUT_MODELS)} at each head's selected input "
+          f"{selected_inputs} for all outputs except input_comparison.csv: "
+          f"{len(main_rows)}/{len(rows)} rows.")
+
+    write_long_csv(main_rows, summary_dir / "long.csv")
+    print(f"Wrote {summary_dir / 'long.csv'}")
+
+    means_rows = write_means_csv(main_rows, summary_dir / "means.csv")
+    print(f"Wrote {summary_dir / 'means.csv'}")
+
+    write_paired_csv(main_rows, persist_dir, summary_dir / "paired.csv")
+    print(f"Wrote {summary_dir / 'paired.csv'}")
+
+    write_input_comparison_csv(rows, persist_dir, summary_dir / "input_comparison.csv")
+    print(f"Wrote {summary_dir / 'input_comparison.csv'}")
+
+    write_table_seed2_selected(means_rows, summary_dir / "table_seed2_selected.tex")
+    print(f"Wrote {summary_dir / 'table_seed2_selected.tex'}")
+
+
+if __name__ == "__main__":
+    main()

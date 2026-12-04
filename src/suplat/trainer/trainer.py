@@ -77,6 +77,32 @@ def byol_loss(
     return loss_1 + loss_2
 
 # =============================================================================
+# SINGLE/MULTI-LABEL PREDICTION HELPERS
+# =============================================================================
+# Shared by scripts/train_head.py and scripts/train_supervised.py — kept here
+# (not in suplat.data.label_sets, which is torch-free) since both of these
+# are torch-dependent. `is_pure` comes from
+# suplat.data.label_sets.is_pure_label_set().
+
+def predict_from_logits(logits_t, is_pure):
+    """(probs_np, preds_np) from a logits tensor: softmax+argmax for
+    single-label sets, sigmoid+0.5-threshold for multi-label."""
+    if is_pure:
+        probs = torch.softmax(logits_t, dim=1).cpu().numpy()
+        preds = probs.argmax(axis=1)
+    else:
+        probs = torch.sigmoid(logits_t).cpu().numpy()
+        preds = (probs >= 0.5).astype(np.float32)
+    return probs, preds
+
+
+def target_tensor(y, is_pure):
+    """LongTensor class ids for CrossEntropyLoss, or FloatTensor multi-hot
+    targets for BCEWithLogitsLoss."""
+    return torch.from_numpy(y).long() if is_pure else torch.from_numpy(y).float()
+
+
+# =============================================================================
 # EMBEDDING EXTRACTION
 # =============================================================================
 

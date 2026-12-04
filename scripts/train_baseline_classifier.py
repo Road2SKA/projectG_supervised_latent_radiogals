@@ -59,8 +59,15 @@ VAL_FRAC = 0.15
 
 
 def _is_pure_ls(label_set: str) -> bool:
-    """Return True for label sets that use single-label multiclass semantics."""
-    return label_set.endswith('_pure')
+    """Return True for label sets that use single-label multiclass semantics.
+
+    "fri_vs_frii" doesn't follow the _pure naming convention (see
+    suplat.data.label_sets.apply_label_set) but is single-label (CE, argmax)
+    by the paper's definition, so it's special-cased here alongside the
+    suffix check. "initial_multilabel" is correctly multi-label (BCE,
+    sigmoid) already, since it doesn't end in '_pure' and needs no special-casing.
+    """
+    return label_set.endswith('_pure') or label_set == 'fri_vs_frii'
 
 
 # ── Dataset ───────────────────────────────────────────────────────────────────
@@ -312,6 +319,7 @@ def _train_one_run(
     model = model.to(device)
 
     # Load BYOL-pretrained backbone weights (enb0 only, before torch.compile)
+    backbone_module = None  # set below iff backbone is frozen (training_mode='linear')
     if getattr(args, 'byol_checkpoint', None) is not None and model_name == 'enb0':
         _ckpt = torch.load(args.byol_checkpoint, map_location="cpu", weights_only=True)
         _sd = {k.replace("_orig_mod.", ""): v
@@ -325,6 +333,14 @@ def _train_one_run(
             model[0].requires_grad_(False)
             n_frozen = sum(p.numel() for p in model[0].parameters())
             print(f"  Linear mode: backbone frozen ({n_frozen:,} params)")
+            # Captured pre-torch.compile so --backbone-bn eval can call .eval()
+            # on it directly every epoch below, without indexing into model[0]
+            # (which may not work once torch.compile() has wrapped `model`).
+            backbone_module = model[0]
+
+    if getattr(args, 'backbone_bn', 'train') == 'eval' and backbone_module is None:
+        print("  --backbone-bn eval has no effect here (requires --training_mode linear, "
+              "model_name='enb0' and --byol_checkpoint).")
 
     if args.compile:
         model = torch.compile(model)
@@ -381,6 +397,11 @@ def _train_one_run(
 
     for epoch in range(1, args.epochs + 1):
         model.train()
+        if backbone_module is not None and getattr(args, 'backbone_bn', 'train') == 'eval':
+            # Diagnostic-only override (see --backbone-bn): forces the frozen
+            # backbone's BatchNorm running stats + Dropout back to eval mode,
+            # undoing the model.train() call above for that submodule only.
+            backbone_module.eval()
         epoch_loss = 0.0
         for batch in train_dl:
             logits, labels_b = _forward(model, batch)
@@ -625,6 +646,15 @@ def main():
                         help="When --byol_checkpoint is provided: 'full' trains all parameters "
                              "(default, current retrainbase behaviour); 'linear' freezes the "
                              "backbone and trains only the classification head.")
+    parser.add_argument('--backbone-bn', default='train', choices=['train', 'eval'],
+                        help="Diagnostic only; no effect unless --training_mode linear (enb0 + "
+                             "--byol_checkpoint, frozen backbone). 'train' (default) reproduces "
+                             "the old behaviour: model.train() is called on the WHOLE model every "
+                             "epoch, so the frozen backbone's BatchNorm running stats keep "
+                             "updating from training-batch statistics and its Dropout(p=0.2) "
+                             "stays active, despite requires_grad=False freezing its weights. "
+                             "'eval' calls .eval() on the frozen backbone right after model.train() "
+                             "each epoch, freezing its BatchNorm running stats and Dropout.")
     parser.add_argument('--f_label', type=float, default=None,
                         help="Label fraction: when set, loads labelled_train_idx_f<f>.npy "
                              "as the training set instead of train_idx.npy. Use this to match "
