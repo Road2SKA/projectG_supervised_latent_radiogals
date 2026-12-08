@@ -13,7 +13,7 @@
 #SBATCH --mail-user=markus.bredberg@epfl.ch
 
 # Final BYOL backbones per outer fold, using THAT fold's own selected
-# config from outputs/hyperparameter_tuning_nested_seed2/scoring/
+# config from outputs/grid_byol/selection/
 # selection_fold<i>.json (scripts/hyperparameter_sweep/score_nested_seed2.py's
 # output) -- folds 2 and 4 picked different hyperparameters from folds
 # 0/1/3, so this needs train_byol.py's new --fold <i> flag (added for this
@@ -72,7 +72,7 @@ source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"
 
-SCORING_DIR="outputs/hyperparameter_tuning_nested_seed2/scoring"
+SCORING_DIR="outputs/grid_byol/selection"
 OUTPUT_TREE="outputs/byol_runs_nested"
 
 # =============================================================================

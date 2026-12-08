@@ -56,7 +56,7 @@ mkdir -p outputs/logs
 DRY_RUN="${DRY_RUN:-0}"
 
 SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
-GRID_DIR="${PERSIST_DIR}/outputs/grids_nested_seed2/supervised"
+GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/supervised"
 SEED=1
 F_LABEL=1
 FOLDS=(0 1 2 3 4)

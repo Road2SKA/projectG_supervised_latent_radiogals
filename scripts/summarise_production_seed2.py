@@ -61,6 +61,17 @@ for the full list of ways this differs from the v2 path:
     -- note the smallest attainable two-sided Wilcoxon p at 5 folds is
     0.0625, so a non-significant p_wilcoxon here is not informative on its
     own; report alongside `p`, never instead of it).
+  - paired.csv carries an explicit "task" column (2026-12-08) -- the
+    "comparison" string (model/input/sw/f only) has no task component, so
+    two different tasks sharing the same (model, input, sw, f) would
+    otherwise produce IDENTICAL comparison strings with nothing to
+    disambiguate them by; consumers must filter on (comparison, metric,
+    task) together. input_comparison.csv (2026-12-08, previously missing
+    for nested entirely) is write_input_comparison_csv_nested()'s sibling
+    of write_input_comparison_csv() -- same row_type "per_input"/"paired"
+    schema, but general over every (task, model, sw, f) cell rather than
+    v2's one fixed (task="wsup", f=1, sw in {0.0, 0.1}) cell, since nested
+    always carries both encoder and projection as parallel rows already.
 
 Directory layout read (both have the SAME depth: task/X/Y/cross_val_<i>/,
 so one glob covers both):
@@ -967,7 +978,16 @@ def write_paired_csv_nested(rows, persist_dir, path):
     Both use _ordered_fold_metrics() unchanged (None if a cell isn't a
     complete 0..4-fold set) -- any comparison missing either side's 5
     folds is SKIPPED and reported (returned, and printed), never silently
-    dropped (requirement: report missing cells)."""
+    dropped (requirement: report missing cells).
+
+    Each output row also carries an explicit "task" column (2026-12-08):
+    the "comparison" string itself (model/input/sw/f only, matching
+    write_input_comparison_csv_nested()'s same string shape) has NO task
+    component, so two different tasks sharing the same (model, input, sw,
+    f) -- e.g. "wsup" and "fri_vs_frii" both at sw=0.1/f=1/encoder --
+    produce IDENTICAL comparison strings. Consumers (e.g.
+    plot_forest_seed2_nested.py) must filter on (comparison, metric, task)
+    together, never (comparison, metric) alone."""
     n_train_mean, n_test_mean = _mean_n_train_test(persist_dir)
 
     by_cell = defaultdict(list)
@@ -977,7 +997,7 @@ def write_paired_csv_nested(rows, persist_dir, path):
     out_rows = []
     skipped = []
 
-    def _add(key_a, key_b, comparison):
+    def _add(key_a, key_b, comparison, task):
         rows_a, rows_b = by_cell.get(key_a, []), by_cell.get(key_b, [])
         vals_a, vals_b = _ordered_fold_metrics(rows_a), _ordered_fold_metrics(rows_b)
         if vals_a is None or vals_b is None:
@@ -985,7 +1005,9 @@ def write_paired_csv_nested(rows, persist_dir, path):
             return
         for metric in vals_a[0]:
             diffs = np.array([vals_a[k][metric] - vals_b[k][metric] for k in range(5)])
-            out_rows.append(paired_comparison(diffs, n_train_mean, n_test_mean, comparison, metric))
+            row = paired_comparison(diffs, n_train_mean, n_test_mean, comparison, metric)
+            row["task"] = task
+            out_rows.append(row)
 
     non_sup_keys = sorted(
         (k for k in by_cell if k[1] != "supervised" and k[3] is not None and k[4] is not None),
@@ -996,21 +1018,21 @@ def write_paired_csv_nested(rows, persist_dir, path):
         sup_task = "fractions" if task == "wsup" else task
         sup_key = (sup_task, "supervised", None, None, f)
         comparison = f"{MODEL_DISPLAY[model]} ({input_}, sw={sw:g}, f={f:g}) vs Supervised"
-        _add((task, model, input_, sw, f), sup_key, comparison)
+        _add((task, model, input_, sw, f), sup_key, comparison, task)
 
     for task, model, input_, sw, f in non_sup_keys:
         if sw == 0.0:
             continue
         sw0_key = (task, model, input_, 0.0, f)
         comparison = f"{MODEL_DISPLAY[model]} ({input_}, f={f:g}): sw={sw:g} vs sw=0"
-        _add((task, model, input_, sw, f), sw0_key, comparison)
+        _add((task, model, input_, sw, f), sw0_key, comparison, task)
 
     if skipped:
         print(f"\n{len(skipped)} paired comparison(s) skipped (incomplete fold data, need 5 each):")
         for comparison, key_a, n_a, key_b, n_b in skipped:
             print(f"  {comparison}: {key_a}={n_a} folds, {key_b}={n_b} folds")
 
-    fieldnames = ["comparison", "metric", "mean_diff", "ci_lo", "ci_hi", "n_pos",
+    fieldnames = ["task", "comparison", "metric", "mean_diff", "ci_lo", "ci_hi", "n_pos",
                   "p_pos", "diffs", "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr",
                   "t", "p", "df"]
     with open(path, "w", newline="") as f:
@@ -1021,6 +1043,79 @@ def write_paired_csv_nested(rows, persist_dir, path):
             out["diffs"] = json.dumps(out["diffs"].tolist())
             writer.writerow(out)
     return out_rows, skipped
+
+
+def write_input_comparison_csv_nested(rows, persist_dir, path):
+    """Nested-layout sibling of write_input_comparison_csv() (2026-12-08,
+    previously missing entirely -- main_nested() never called an
+    equivalent). Same two row kinds (row_type "per_input"/"paired") and
+    same statistics (_fold_interval()'s mean+68%-interval; Appendix-B
+    paired_comparison() on Macro F1 for projection vs encoder), but
+    GENERAL over every (task, model, sw, f) cell actually present --
+    unlike v2's one fixed (task="wsup", f=1, sw in {0.0, 0.1}) cell --
+    because nested already carries both encoder AND projection as
+    parallel groups for every cell (see module docstring), not one input
+    pre-selected per head. Supervised is excluded (no --input axis).
+    Each row also carries an explicit "task" and "f" column (v2's version
+    has neither as a real axis, since both were fixed constants there)."""
+    n_train_mean, n_test_mean = _mean_n_train_test(persist_dir)
+
+    by_cell = defaultdict(list)
+    for r in rows:
+        if r["model"] == "supervised" or r.get("input") not in INPUT_VALUES:
+            continue
+        by_cell[(r["task"], r["model"], r["sw"], r["f"], r["input"])].append(r)
+
+    cells = sorted({key[:4] for key in by_cell})
+
+    out_rows = []
+
+    # ── per-input mean + 68% interval, 7 metrics ────────────────────────────
+    for task, model, sw, f in cells:
+        for input_value in INPUT_VALUES:
+            cell_rows = by_cell.get((task, model, sw, f, input_value), [])
+            if not cell_rows:
+                continue
+            if len(cell_rows) != 5:
+                print(f"WARNING: task={task} model={model} sw={sw} f={f} input={input_value} "
+                      f"has n_folds={len(cell_rows)} (expected 5)")
+            for metric in MEAN_STD_METRICS:
+                vals = np.array([r[metric] for r in cell_rows], dtype=np.float64)
+                vals = vals[~np.isnan(vals)]
+                if len(vals) == 0:
+                    continue
+                mean, lo, hi = _fold_interval(vals)
+                out_rows.append({
+                    "row_type": "per_input", "task": task, "model": model, "sw": sw, "f": f,
+                    "input": input_value, "metric": metric,
+                    "mean": mean, "lo": lo, "hi": hi, "n_folds": len(vals),
+                })
+
+    # ── paired stats: projection vs encoder, Macro F1, per (task, model, sw, f) ──
+    for task, model, sw, f in cells:
+        vals_proj = _ordered_single_metric(by_cell.get((task, model, sw, f, "projection"), []),
+                                            "test_macro_f1")
+        vals_enc = _ordered_single_metric(by_cell.get((task, model, sw, f, "encoder"), []),
+                                           "test_macro_f1")
+        comparison = f"{MODEL_DISPLAY[model]} (sw={sw:g}, f={f:g}): projection vs encoder"
+        if vals_proj is None or vals_enc is None:
+            print(f"WARNING: [{task}] {comparison}: skipped -- incomplete fold data")
+            continue
+        diffs = np.array(vals_proj) - np.array(vals_enc)
+        paired_row = paired_comparison(diffs, n_train_mean, n_test_mean, comparison, "Macro F1")
+        paired_row["diffs"] = json.dumps(paired_row["diffs"].tolist())
+        out_rows.append({"row_type": "paired", "task": task, "model": model, "sw": sw, "f": f,
+                          **paired_row})
+
+    fieldnames = ["row_type", "task", "model", "sw", "f", "input", "metric", "mean", "lo", "hi",
+                  "n_folds", "comparison", "mean_diff", "ci_lo", "ci_hi", "n_pos", "p_pos", "diffs",
+                  "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr", "t", "p", "df"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in out_rows:
+            writer.writerow({fn: row.get(fn, "") for fn in fieldnames})
+    return out_rows
 
 
 def write_tables_nested(means_rows, summary_dir):
@@ -1106,6 +1201,10 @@ def main_nested(persist_dir, prod_root, summary_dir):
     paired_rows, skipped = write_paired_csv_nested(rows, persist_dir, summary_dir / "paired.csv")
     print(f"Wrote {summary_dir / 'paired.csv'} ({len(paired_rows)} rows, "
           f"{len(skipped)} comparison(s) skipped)")
+
+    input_comparison_rows = write_input_comparison_csv_nested(
+        rows, persist_dir, summary_dir / "input_comparison.csv")
+    print(f"Wrote {summary_dir / 'input_comparison.csv'} ({len(input_comparison_rows)} rows)")
 
     tex_paths = write_tables_nested(means_rows, summary_dir)
     for p in tex_paths:

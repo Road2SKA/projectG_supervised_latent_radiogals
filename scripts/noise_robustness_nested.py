@@ -452,9 +452,9 @@ def merge(out_dir):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--prod-dir", default="production_nested_seed2_pbn",
+    ap.add_argument("--prod-dir", default="final_classifiers",
                      help="Name of the $PERSIST_DIR/outputs/ subdirectory to read "
-                          "checkpoints/results from (default: production_nested_seed2_pbn).")
+                          "checkpoints/results from (default: final_classifiers).")
     ap.add_argument("--byol-subdir", default="byol_preciseBN",
                      help="Which embeddings subdir / checkpoint variant to use (default: "
                           "byol_preciseBN -> byol_model_best_preciseBN.pt; 'byol' -> the "

@@ -25,8 +25,8 @@ selection/tie), $\\ddagger$ (v1-restricted selection), both, or neither.
 Usage:
     python scripts/hyperparameter_sweep/make_latex_table_nested_seed2.py
     python scripts/hyperparameter_sweep/make_latex_table_nested_seed2.py \\
-        --scoring-dir outputs/hyperparameter_tuning_nested_seed2/scoring \\
-        --out outputs/hyperparameter_tuning_nested_seed2/scoring/table_lr_encoder_f1.tex
+        --scoring-dir outputs/grid_byol/selection \\
+        --out outputs/grid_byol/selection/table_lr_encoder_f1.tex
 """
 
 import argparse
@@ -172,7 +172,7 @@ def to_latex(table, folds):
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scoring-dir", type=Path,
-                     default=Path("outputs/hyperparameter_tuning_nested_seed2/scoring"))
+                     default=Path("outputs/grid_byol/selection"))
     ap.add_argument("--out", type=Path, default=None,
                      help="default: <scoring-dir>/table_lr_encoder_f1.tex")
     return ap.parse_args()

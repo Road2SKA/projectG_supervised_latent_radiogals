@@ -12,7 +12,7 @@
 #SBATCH --mail-user=markus.bredberg@epfl.ch
 
 # PREREQUISITE for jobs/sbatch_prod_heads_nested_seed2_v1.sh's sw>0 cells:
-# every one of the 65 outputs/byol_runs_nested_v1/byol_runs/*/cross_val_<i>/
+# every one of the 65 outputs/final_byol/byol_runs/*/cross_val_<i>/
 # dirs (jobs/byol_hyperparameter_tuning/sbatch_train_final_backbones_nested_seed2_v1.sh's
 # own output) is missing train_index.npy/test_index.npy/unlabelled_index.npy
 # -- train_byol.py itself NEVER writes these (only
@@ -49,7 +49,7 @@ set -euo pipefail
 : "${PERSIST_DIR:?Set PERSIST_DIR}"
 
 DRY_RUN="${DRY_RUN:-0}"
-NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/byol_runs_nested_v1/byol_runs"
+NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/final_byol/byol_runs"
 SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
 
 N=0

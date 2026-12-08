@@ -22,7 +22,7 @@ selection_v1_fold<i>.json per fold, next to the old files.
 Usage:
     python scripts/hyperparameter_sweep/select_v1_nested_seed2.py
     python scripts/hyperparameter_sweep/select_v1_nested_seed2.py \\
-        --scoring-dir outputs/hyperparameter_tuning_nested_seed2/scoring
+        --scoring-dir outputs/grid_byol/selection
 """
 
 import argparse
@@ -72,7 +72,7 @@ def load_table(scoring_dir):
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scoring-dir", type=Path,
-                     default=Path("outputs/hyperparameter_tuning_nested_seed2/scoring"))
+                     default=Path("outputs/grid_byol/selection"))
     ap.add_argument("--folds", type=int, nargs="+", default=None,
                      help="default: every fold present in lr_encoder_f1_table.csv")
     return ap.parse_args()

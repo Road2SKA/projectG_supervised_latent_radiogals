@@ -3,7 +3,7 @@ jobs/byol_hyperparameter_tuning/sbatch_train_final_backbones_nested_seed2_v1.sh
 -- the v1-restricted (VICReg-ON only) sibling of
 sbatch_train_final_backbones_nested_seed2.sh. Verifies every one of the 65
 array tasks (5 folds x 13 (sw, f) pairs) resolves a VICReg-on config and
-writes to the new outputs/byol_runs_nested_v1 tree, never the original
+writes to the new outputs/final_byol tree, never the original
 outputs/byol_runs_nested/.
 
 Only ever sets DRY_RUN=1, which makes the script print the planned
@@ -69,8 +69,8 @@ def test_every_run_writes_to_new_v1_tree_not_the_original(all_cmd_lines):
     for cmd in all_cmd_lines:
         tokens = cmd.split()
         out_dir = tokens[tokens.index("--output-dir") + 1]
-        assert out_dir == "outputs/byol_runs_nested_v1"
-        assert "byol_runs_nested_v1" not in "outputs/byol_runs_nested"  # sanity: distinct strings
+        assert out_dir == "outputs/final_byol"
+        assert "final_byol" not in "outputs/byol_runs_nested"  # sanity: distinct strings
 
 
 def test_every_resolved_config_is_vicreg_on(all_cmd_lines):
@@ -96,7 +96,7 @@ def test_sw0_never_trained_here(all_cmd_lines):
 def test_dry_run_never_writes_under_the_original_byol_runs_nested_tree():
     # The ORIGINAL (all-32-config-selected) tree must stay byte-for-byte
     # untouched by this v1-restricted job -- snapshot-based (not a bare
-    # existence check) since outputs/byol_runs_nested_v1/ is legitimately
+    # existence check) since outputs/final_byol/ is legitimately
     # being populated concurrently by the real (non-DRY_RUN) SLURM job this
     # script was written for; a plain "does this path exist" assertion
     # would be a false positive against that unrelated, real activity.

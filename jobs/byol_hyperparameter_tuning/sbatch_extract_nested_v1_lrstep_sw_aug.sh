@@ -15,7 +15,7 @@
 # Fills the aug-view gap found when jobs/sbatch_prod_heads_nested_seed2_v1.sh
 # (job 5554564) FAILED on folds 0/2/3: Linear_projection (fold 0) and
 # MLP2_projection (fold 3) both select aug=quart_ext_nonoise, and the
-# lrstep config's sw>0 backbones under outputs/byol_runs_nested_v1/ -- unlike
+# lrstep config's sw>0 backbones under outputs/final_byol/ -- unlike
 # the production/lrconst config (folds 1/2/4), which already had this
 # extraction done historically under outputs/byol_runs/ and whose files were
 # simply copied over (verified by checksum, see the fold-0/3 sw=0.0 cells
@@ -57,7 +57,7 @@ source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"
 
-NESTED_V1_ROOT="${PERSIST_DIR}/outputs/byol_runs_nested_v1/byol_runs"
+NESTED_V1_ROOT="${PERSIST_DIR}/outputs/final_byol/byol_runs"
 SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
 BACKBONE_CONFIG="pd128_qext_v1_wd1e-3_lrstep"
 AUG="quart_ext_nonoise"

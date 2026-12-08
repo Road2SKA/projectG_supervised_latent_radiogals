@@ -5,7 +5,7 @@ which selects once over a single train/val/test split).
 
 Groups, one independent selection per (group, fold):
   Supervised                           jobs/sbatch_grid_supervised_nested_seed2.sh
-                                        (outputs/grids_nested_seed2/supervised/,
+                                        (outputs/grid_classifiers/supervised/,
                                         72 configs). Trains on raw images --
                                         no BYOL backbone dependency, so this
                                         group is scorable as soon as its own
@@ -355,7 +355,7 @@ def write_group_table(tex_path, group, table_rows, folds, selections):
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--supervised-grid-dir", type=Path,
-                     default=Path("outputs/grids_nested_seed2/supervised"))
+                     default=Path("outputs/grid_classifiers/supervised"))
     ap.add_argument("--heads-grid-dir", type=Path,
                      default=Path("outputs/grids_nested_seed2/heads_v1"),
                      help="VICReg-ON-restricted heads grid (jobs/sbatch_grid_heads_nested_seed2_v1.sh)")

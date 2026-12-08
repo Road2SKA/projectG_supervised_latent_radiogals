@@ -1,8 +1,8 @@
 """Tests for scripts/plot_forest_seed2_nested.py against a tiny fake
 paired.csv -- never touches a real tree. Matplotlib figure creation is
 exercised end-to-end via main() (Agg backend, headless-safe); correctness
-of row lookup / the comparison-string ambiguity guard is tested directly
-against build_forest_data()/_lookup()."""
+of row lookup / the task-disambiguation fix is tested directly against
+build_forest_data()/_lookup()."""
 import csv
 import json
 import sys
@@ -15,14 +15,14 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import plot_forest_seed2_nested as pfn  # noqa: E402
 
-FIELDNAMES = ["comparison", "metric", "mean_diff", "ci_lo", "ci_hi", "n_pos",
+FIELDNAMES = ["task", "comparison", "metric", "mean_diff", "ci_lo", "ci_hi", "n_pos",
               "p_pos", "diffs", "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr",
               "t", "p", "df"]
 
 
-def _row(comparison, metric, mean_diff=0.05, ci_lo=0.01, ci_hi=0.09, p_pos=0.9):
+def _row(comparison, metric, task="wsup", mean_diff=0.05, ci_lo=0.01, ci_hi=0.09, p_pos=0.9):
     return {
-        "comparison": comparison, "metric": metric, "mean_diff": mean_diff,
+        "task": task, "comparison": comparison, "metric": metric, "mean_diff": mean_diff,
         "ci_lo": ci_lo, "ci_hi": ci_hi, "n_pos": 4, "p_pos": p_pos,
         "diffs": json.dumps([0.01, 0.02, 0.03, 0.04, 0.05]),
         "p_uncorrected": 0.1, "p_wilcoxon": 0.1, "std_diff": 0.02, "se_corr": 0.01,
@@ -57,7 +57,7 @@ def test_build_forest_data_finds_populated_rows(tmp_path):
     df = pd.DataFrame(rows)
     df["diffs"] = df["diffs"].apply(json.loads)
 
-    data_w0, data_sup = pfn.build_forest_data(df, "encoder", 0.1, 1.0)
+    data_w0, data_sup = pfn.build_forest_data(df, "encoder", 0.1, 1.0, "wsup")
     for clf_display in pfn._CLF_ORDER:
         for row_name in pfn._ROW_NAMES:
             assert data_w0[(clf_display, row_name)] is not None
@@ -69,29 +69,67 @@ def test_build_forest_data_reports_missing_rows_as_none(tmp_path, capsys):
     df = pd.DataFrame([], columns=FIELDNAMES)
     df["diffs"] = df["diffs"] if "diffs" in df else []
 
-    data_w0, data_sup = pfn.build_forest_data(df, "encoder", 0.1, 1.0)
+    data_w0, data_sup = pfn.build_forest_data(df, "encoder", 0.1, 1.0, "wsup")
     assert all(v is None for v in data_w0.values())
     assert all(v is None for v in data_sup.values())
     out = capsys.readouterr().out
     assert "WARNING forest plot" in out
 
 
-def test_lookup_raises_on_ambiguous_duplicate_comparison_metric(tmp_path):
-    """Two rows with the SAME comparison+metric (the task-collision
-    ambiguity described in _lookup()'s docstring) must raise, not silently
-    pick one."""
+def test_lookup_disambiguates_same_comparison_metric_by_task(tmp_path):
+    """Two rows sharing the SAME comparison+metric but with DIFFERENT task
+    values (the exact collision write_paired_csv_nested()'s comparison
+    string -- model/input/sw/f only -- cannot avoid on its own) must each
+    be found correctly via the task column, not raise and not pick the
+    wrong one."""
     import pandas as pd
     vs_sw0, _ = pfn.nested_comparison_strings("linear", "encoder", 0.1, 1.0)
-    df = pd.DataFrame([_row(vs_sw0, "Macro F1"), _row(vs_sw0, "Macro F1", mean_diff=0.99)])
+    df = pd.DataFrame([
+        _row(vs_sw0, "Macro F1", task="wsup", mean_diff=0.11),
+        _row(vs_sw0, "Macro F1", task="fri_vs_frii", mean_diff=0.99),
+    ])
+    df["diffs"] = df["diffs"].apply(json.loads)
+
+    wsup_row = pfn._lookup(df, "linear", "Macro", "encoder", 0.1, 1.0, vs_supervised=False, task="wsup")
+    other_row = pfn._lookup(df, "linear", "Macro", "encoder", 0.1, 1.0, vs_supervised=False, task="fri_vs_frii")
+    assert wsup_row["mean"] == pytest.approx(0.11)
+    assert other_row["mean"] == pytest.approx(0.99)
+
+
+def test_lookup_raises_on_true_duplicate_same_task(tmp_path):
+    """Two rows with the SAME comparison+metric+task (a genuine duplicate,
+    not the task-collision case) must still raise -- the task filter
+    disambiguates legitimate collisions, it doesn't mask real duplicates."""
+    import pandas as pd
+    vs_sw0, _ = pfn.nested_comparison_strings("linear", "encoder", 0.1, 1.0)
+    df = pd.DataFrame([_row(vs_sw0, "Macro F1", task="wsup"),
+                        _row(vs_sw0, "Macro F1", task="wsup", mean_diff=0.99)])
     df["diffs"] = df["diffs"].apply(json.loads)
 
     with pytest.raises(ValueError, match="AMBIGUOUS"):
-        pfn._lookup(df, "linear", "Macro", "encoder", 0.1, 1.0, vs_supervised=False)
+        pfn._lookup(df, "linear", "Macro", "encoder", 0.1, 1.0, vs_supervised=False, task="wsup")
+
+
+def test_build_forest_data_only_uses_rows_for_the_requested_task(tmp_path):
+    """A row for a different task at the SAME comparison/metric must not
+    leak into the requested task's data."""
+    import pandas as pd
+    vs_sw0, vs_sup = pfn.nested_comparison_strings("linear", "encoder", 0.1, 1.0)
+    rows = [
+        _row(vs_sw0, "Macro F1", task="wsup", mean_diff=0.11),
+        _row(vs_sup, "Macro F1", task="wsup", mean_diff=0.12),
+        _row(vs_sw0, "Macro F1", task="fri_vs_frii", mean_diff=0.77),
+    ]
+    df = pd.DataFrame(rows)
+    df["diffs"] = df["diffs"].apply(json.loads)
+
+    data_w0, _ = pfn.build_forest_data(df, "encoder", 0.1, 1.0, "wsup")
+    assert data_w0[(pfn._CLF_ORDER[0], "Macro")]["mean"] == pytest.approx(0.11)
 
 
 def test_main_writes_pdf_against_fake_prod_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
-    paired_csv = tmp_path / "outputs" / "production_nested_seed2_pbn" / "summary" / "paired.csv"
+    paired_csv = tmp_path / "outputs" / "final_classifiers" / "summary" / "paired.csv"
     rows = []
     for clf_key in pfn._CLF_KEYS:
         vs_sw0, vs_sup = pfn.nested_comparison_strings(clf_key, "encoder", 0.1, 1.0)

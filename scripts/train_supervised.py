@@ -86,6 +86,17 @@ NUM_WORKERS = 4
 DEFAULT_DATA_DIR = Path("/users/mbredber/p3_SUPLAT/data/preprocessed/lotss")
 F_CHOICES = [0.05, 0.1, 0.25, 0.5, 1]  # matches make_val_split_cv.py's F_CHOICES
 
+# --out-dir must resolve under one of these $PERSIST_DIR/outputs/ subdirs --
+# module-level (not just a local in main()) so tests/jobs can check a new
+# job's target against the SAME list this script actually enforces,
+# instead of a second hardcoded copy that can silently drift out of sync.
+# See tests/test_pbn_job_out_dirs_allowed.py.
+ALLOWED_OUTPUT_SUBDIRS = [
+    "grids_seed1", "grids_seed1_test", "grids_seed1_regression", "grids_seed1_v2",
+    "production_seed2", "production_seed2_v2",
+    "grids_nested_seed2", "production_nested_seed2", "final_classifiers", "grid_classifiers",
+]
+
 
 def parse_args():
     ap = argparse.ArgumentParser(
@@ -255,16 +266,7 @@ def main():
     # production_seed2_v2/ is the same production tree re-run with the
     # grids_seed1_v2/ selection (see jobs/sbatch_prod_heads_seed2_v2.sh /
     # jobs/sbatch_prod_supervised_seed2_v2.sh).
-    allowed_roots = [
-        (Path(persist_dir) / "outputs" / "grids_seed1").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_seed1_test").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_seed1_regression").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_seed1_v2").resolve(),
-        (Path(persist_dir) / "outputs" / "production_seed2").resolve(),
-        (Path(persist_dir) / "outputs" / "production_seed2_v2").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_nested_seed2").resolve(),
-        (Path(persist_dir) / "outputs" / "production_nested_seed2").resolve(),
-    ]
+    allowed_roots = [(Path(persist_dir) / "outputs" / d).resolve() for d in ALLOWED_OUTPUT_SUBDIRS]
     out_dir = args.out_dir.resolve()
     if not any(_path_is_under(out_dir, root) for root in allowed_roots):
         sys.exit(f"ERROR: --out-dir must be inside one of {allowed_roots} (got: {out_dir}).")

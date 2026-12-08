@@ -13,7 +13,7 @@
 #SBATCH --mail-user=markus.bredberg@epfl.ch
 
 # Retrains sw=0.0/f=1 for all 5 outer folds, each fold's OWN v1-selected
-# config, into outputs/byol_runs_nested_v1/ -- UNIFYING sw=0 into the same
+# config, into outputs/final_byol/ -- UNIFYING sw=0 into the same
 # tree as the sw>0 final backbones (jobs/sbatch_train_final_backbones_nested_seed2_v1.sh),
 # instead of sw=0 living scattered across outputs/byol_runs/ (production
 # config, folds 1/2/4) and outputs/hyperparameter_tuning_nested_seed2/byol_runs/
@@ -56,8 +56,8 @@ source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"
 
-SCORING_DIR="outputs/hyperparameter_tuning_nested_seed2/scoring"
-OUTPUT_TREE="outputs/byol_runs_nested_v1"
+SCORING_DIR="outputs/grid_byol/selection"
+OUTPUT_TREE="outputs/final_byol"
 SPLITS_ROOT="outputs/data_splits/2"
 FRACTIONS=("0.05" "0.1" "0.25" "0.5")
 

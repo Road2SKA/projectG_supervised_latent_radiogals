@@ -31,7 +31,7 @@
 #   multilabel:  f=1,                     initial_multilabel  (1)
 #
 # Config: this fold's own selection_Supervised_fold<i>.json's selected
-# config, re-looked-up in outputs/grids_nested_seed2/supervised/<name>/
+# config, re-looked-up in outputs/grid_classifiers/supervised/<name>/
 # fold_<i>/config.json for the real hyperparameter values (same pattern as
 # the heads job, not hard-coded here).
 #

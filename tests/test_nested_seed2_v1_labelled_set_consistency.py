@@ -1,6 +1,6 @@
 """Verifies an invariant jobs/sbatch_train_final_backbones_nested_seed2_v1.sh's
 own header comment ASSERTS but never independently checks: for every
-(fold, f) a byol_runs_nested_v1/ fraction backbone (sw in {0.05, 0.1} x f in
+(fold, f) a final_byol/ fraction backbone (sw in {0.05, 0.1} x f in
 {0.05, 0.1, 0.25, 0.5}, all 5 folds) actually trained at, plus f=1 (checked
 unconditionally, independent of sw -- used throughout the whole nested
 pipeline, not just the fraction backbones):
@@ -22,7 +22,7 @@ make_val_split_cv.py last wrote them, independent of whatever
 labelled_train_idx_f{f}.npy says today.
 
 Per (fold, f) case SKIPS CLEANLY (not a failure) if any of the four split
-files, or (for the fraction cases) the matching byol_runs_nested_v1/ run
+files, or (for the fraction cases) the matching final_byol/ run
 directory, doesn't exist yet.
 """
 import json
@@ -33,7 +33,7 @@ import pytest
 
 PERSIST = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT")
 SPLITS_ROOT = PERSIST / "outputs" / "data_splits" / "2"
-NESTED_V1_RUNS = PERSIST / "outputs" / "byol_runs_nested_v1" / "byol_runs"
+NESTED_V1_RUNS = PERSIST / "outputs" / "final_byol" / "byol_runs"
 SCORING_DIR = PERSIST / "outputs" / "hyperparameter_tuning_nested_seed2" / "scoring"
 
 FOLDS = [0, 1, 2, 3, 4]

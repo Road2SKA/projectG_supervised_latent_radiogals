@@ -55,8 +55,8 @@ from suplat.models.byol_models import BYOLEfficientNetB0
 from suplat.trainer.trainer import extract_embeddings_from_loader, extract_raw_embeddings_from_loader
 
 PERSIST = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT")
-SCORING_DIR = PERSIST / "outputs/hyperparameter_tuning_nested_seed2/scoring"
-NESTED_V1_ROOT = PERSIST / "outputs/byol_runs_nested_v1/byol_runs"
+SCORING_DIR = PERSIST / "outputs/grid_byol/selection"
+NESTED_V1_ROOT = PERSIST / "outputs/final_byol/byol_runs"
 DATA_DIR = PERSIST / "data/preprocessed/lotss" if (PERSIST / "data/preprocessed/lotss").exists() \
     else Path("/users/mbredber/p3_SUPLAT/data/preprocessed/lotss")
 

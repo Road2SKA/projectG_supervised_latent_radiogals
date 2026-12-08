@@ -10,7 +10,7 @@ The script hardcodes PERSIST_DIR to the real store path (same convention
 as every other job script in this repo -- `export PERSIST_DIR=...` at the
 top, not read from the environment), so this exercises the REAL script
 via DRY_RUN=1 (safe -- never touches disk) against the REAL
-outputs/byol_runs_nested_v1/byol_runs/ tree, which already contains both
+outputs/final_byol/byol_runs/ tree, which already contains both
 plain and "_labelfix"-suffixed run names -- exactly the mix that broke
 job 5556051.
 """
@@ -56,7 +56,7 @@ def _run_dry():
 
 
 def test_real_script_dry_run_handles_the_real_mixed_tree_without_erroring():
-    """End-to-end: the real tree under outputs/byol_runs_nested_v1/byol_runs/
+    """End-to-end: the real tree under outputs/final_byol/byol_runs/
     already contains both plain (e.g. ..._sw0.05_f1) and _labelfix
     (..._sw0.05_f1_labelfix) run names side by side -- exactly the
     situation that crashed job 5556051 partway through. DRY_RUN=1 must get

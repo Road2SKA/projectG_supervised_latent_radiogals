@@ -44,7 +44,7 @@ script; the held-out test fold stays completely unseen. See
 tests/test_score_nested_seed2_no_test_idx.py (an AST check, not just a
 runtime check) for what enforces this.
 
-Outputs, under --out-dir (default outputs/hyperparameter_tuning_nested_seed2/scoring/):
+Outputs, under --out-dir (default outputs/grid_byol/selection/):
   scores_full.csv          long format: run_name,fold,embedding,classifier,
                             f1_macro,accuracy,auc_macro,recall_macro,
                             n_train_sub,n_val (one row per config x fold x

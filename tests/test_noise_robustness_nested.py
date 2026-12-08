@@ -182,14 +182,14 @@ def test_run_image_noise_level0_matches_production_with_fake_models(fake_env, mo
     persist_dir = fake_env
     fold = 0
     _build_splits(persist_dir, fold)
-    prod_dir = persist_dir / "outputs" / "production_nested_seed2_pbn"
+    prod_dir = persist_dir / "outputs" / "final_classifiers"
 
     # one head (linear, sw=0.0) is enough to exercise the full path.
     monkeypatch.setattr(nrn, "HEAD_MODELS", ["linear"])
     monkeypatch.setattr(nrn, "IMAGE_SW_VALS", [0.0])
     monkeypatch.setattr(nrn, "IMAGE_SIGMAS", [0.0])   # only the hard-check level
 
-    byol_run_dir = persist_dir / "outputs" / "byol_runs_nested_v1" / "byol_runs" / "cfgA_sw0.0_f1" / "data_seed_2" / "training_seed_2" / "cross_val_0"
+    byol_run_dir = persist_dir / "outputs" / "final_byol" / "byol_runs" / "cfgA_sw0.0_f1" / "data_seed_2" / "training_seed_2" / "cross_val_0"
     byol_data_dir = _build_byol_run_dir(byol_run_dir, "byol_preciseBN")
     splits_dir = persist_dir / "outputs" / "data_splits" / "2" / f"cross_val_{fold}"
     run_dir, head, cfg = _build_head_run(prod_dir, "linear", 0.0, fold, byol_run_dir,
@@ -255,12 +255,12 @@ def test_run_feature_noise_honors_config_byol_subdir_over_cli_default(fake_env, 
     persist_dir = fake_env
     fold = 0
     _build_splits(persist_dir, fold)
-    prod_dir = persist_dir / "outputs" / "production_nested_seed2_pbn"
+    prod_dir = persist_dir / "outputs" / "final_classifiers"
     monkeypatch.setattr(nrn, "HEAD_MODELS", ["linear"])
     monkeypatch.setattr(nrn, "FEATURE_SW_VALS", [0.0])
     monkeypatch.setattr(nrn, "FEATURE_SIGMAS", [0.0])
 
-    byol_run_dir = persist_dir / "outputs" / "byol_runs_nested_v1" / "byol_runs" / "cfgA_sw0.0_f1" / "data_seed_2" / "training_seed_2" / "cross_val_0"
+    byol_run_dir = persist_dir / "outputs" / "final_byol" / "byol_runs" / "cfgA_sw0.0_f1" / "data_seed_2" / "training_seed_2" / "cross_val_0"
     # the run's OWN recorded subdir is "byol_other", not the CLI default "byol_preciseBN".
     byol_data_dir = _build_byol_run_dir(byol_run_dir, "byol_other")
     splits_dir = persist_dir / "outputs" / "data_splits" / "2" / f"cross_val_{fold}"

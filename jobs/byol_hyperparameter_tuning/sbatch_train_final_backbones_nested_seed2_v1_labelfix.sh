@@ -64,8 +64,8 @@ source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"
 
-SCORING_DIR="outputs/hyperparameter_tuning_nested_seed2/scoring"
-OUTPUT_TREE="outputs/byol_runs_nested_v1"
+SCORING_DIR="outputs/grid_byol/selection"
+OUTPUT_TREE="outputs/final_byol"
 SPLITS_ROOT="outputs/data_splits/2"
 
 # =============================================================================

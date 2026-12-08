@@ -45,7 +45,7 @@ def _make_dataset(persist_root):
 
 def _backbone_dir(persist_root, config, sw, f, labelfix, fold):
     suffix = "_labelfix" if labelfix else ""
-    return (persist_root / "outputs" / "byol_runs_nested_v1" / "byol_runs" /
+    return (persist_root / "outputs" / "final_byol" / "byol_runs" /
             f"{config}_sw{sw}_f{f}{suffix}" / "data_seed_2" / "training_seed_2" /
             f"cross_val_{fold}")
 
@@ -236,6 +236,125 @@ def test_paired_csv_nested_reports_incomplete_comparison_as_skipped(persist_root
     assert "comparison(s) skipped" in capsys.readouterr().out
 
 
+def test_paired_csv_nested_includes_task_column(persist_root):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        bb_sw1 = _backbone_dir(tmp_path, "cfgA", "0.1", "1", labelfix=True, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.1_f1_labelfix", fold, 1.0, run_dir=bb_sw1)
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows, _skipped = sps.write_paired_csv_nested(rows, tmp_path, tmp_path / "paired.csv")
+
+    assert out_rows  # sanity: something was actually written
+    for r in out_rows:
+        assert r["task"] == "wsup"
+
+    import csv as _csv
+    with open(tmp_path / "paired.csv") as fh:
+        header = next(_csv.reader(fh))
+    assert header[0] == "task"
+
+
+def test_paired_csv_nested_task_disambiguates_colliding_comparison_strings(persist_root):
+    """Two DIFFERENT tasks ("wsup" and "fri_vs_frii") at the exact same
+    (model, input, sw, f) produce IDENTICAL "comparison" strings (no task
+    component in the string itself) -- the "task" column must still let a
+    caller tell the two rows apart."""
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        bb_sw1 = _backbone_dir(tmp_path, "cfgA", "0.1", "1", labelfix=True, fold=fold)
+        for task in ("wsup", "fri_vs_frii"):
+            _make_run(tmp_path, labels, task, "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+            _make_run(tmp_path, labels, task, "Linear_encoder", "sw0.1_f1_labelfix", fold, 1.0, run_dir=bb_sw1)
+        # Supervised only exists under "fractions" (wsup's own vs-Supervised
+        # comparison reads it from there) -- "fri_vs_frii" has no Supervised
+        # run of its own in this fixture, so its "vs Supervised" family is
+        # expected to be skipped; irrelevant to what this test checks (the
+        # sw=0.1-vs-sw=0 family, present for both tasks).
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows, skipped = sps.write_paired_csv_nested(rows, tmp_path, tmp_path / "paired.csv")
+    assert all("vs Supervised" in s[0] for s in skipped)
+
+    sw_vs_0 = [r for r in out_rows if r["comparison"].endswith("sw=0.1 vs sw=0") and r["metric"] == "Macro F1"]
+    tasks_seen = {r["task"] for r in sw_vs_0}
+    assert tasks_seen == {"wsup", "fri_vs_frii"}
+    # the two colliding rows must be independently selectable by (comparison, metric, task).
+    assert len(sw_vs_0) == 2
+
+
+def test_input_comparison_csv_nested_per_input_and_paired_rows(persist_root):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb)
+        _make_run(tmp_path, labels, "wsup", "Linear_projection", "sw0.0_f1", fold, 1.0, run_dir=bb)
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows = sps.write_input_comparison_csv_nested(rows, tmp_path, tmp_path / "input_comparison.csv")
+
+    per_input = [r for r in out_rows if r["row_type"] == "per_input"]
+    paired = [r for r in out_rows if r["row_type"] == "paired"]
+
+    # encoder + projection, 7 metrics each -> 14 per_input rows; none from Supervised.
+    assert {r["input"] for r in per_input} == {"encoder", "projection"}
+    assert all(r["task"] == "wsup" and r["model"] == "linear" and r["f"] == 1.0 for r in per_input)
+    assert len(per_input) == 2 * len(sps.MEAN_STD_METRICS)
+
+    # exactly one paired (projection vs encoder, Macro F1) row for this cell.
+    assert len(paired) == 1
+    assert paired[0]["task"] == "wsup"
+    assert paired[0]["comparison"] == "Linear probe (sw=0, f=1): projection vs encoder"
+    assert "mean_diff" in paired[0]
+
+    import csv as _csv
+    with open(tmp_path / "input_comparison.csv") as fh:
+        header = next(_csv.reader(fh))
+    assert "task" in header and "f" in header
+
+
+def test_input_comparison_csv_nested_excludes_supervised(persist_root):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows = sps.write_input_comparison_csv_nested(rows, tmp_path, tmp_path / "input_comparison.csv")
+    assert out_rows == []
+
+
+def test_input_comparison_csv_nested_warns_on_incomplete_folds(persist_root, capsys):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(3):  # only 3/5 -- incomplete
+        bb = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows = sps.write_input_comparison_csv_nested(rows, tmp_path, tmp_path / "input_comparison.csv")
+
+    per_input = [r for r in out_rows if r["row_type"] == "per_input"]
+    assert per_input and all(r["n_folds"] == 3 for r in per_input)
+    assert "n_folds=3 (expected 5)" in capsys.readouterr().out
+    # paired row needs BOTH inputs complete at 5 folds -- encoder alone, incomplete -> skipped.
+    assert [r for r in out_rows if r["row_type"] == "paired"] == []
+
+
 def test_main_nested_end_to_end_writes_all_outputs_and_reports_missing(persist_root, capsys):
     tmp_path, labels = persist_root
     prod_root = tmp_path / "outputs" / "production_nested_seed2"
@@ -255,3 +374,4 @@ def test_main_nested_end_to_end_writes_all_outputs_and_reports_missing(persist_r
     assert (summary_dir / "means.csv").is_file()
     assert (summary_dir / "paired.csv").is_file()
     assert (summary_dir / "table_nested_wsup.tex").is_file()
+    assert (summary_dir / "input_comparison.csv").is_file()

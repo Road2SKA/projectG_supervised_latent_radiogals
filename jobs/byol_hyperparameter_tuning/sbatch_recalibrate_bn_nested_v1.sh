@@ -20,7 +20,7 @@
 # Recalibrates BatchNorm running statistics ("precise BN") and
 # re-extracts embeddings for all 95 backbones
 # scripts/list_preciseBN_backbones.py enumerates: 65 _labelfix + 25
-# sw=0.0 production backbones in byol_runs_nested_v1/, plus the 5
+# sw=0.0 production backbones in final_byol/, plus the 5
 # tuning-view backbones the heads_v1/knn_rf_v1 TUNING grids and
 # scripts/hyperparameter_sweep/select_v1_nested_seed2.py used. See
 # scripts/recalibrate_bn.py's own module docstring for the full
@@ -49,9 +49,18 @@
 #       --out-csv  outputs/logs/nested_v1/preciseBN/rankme_summary.csv
 #
 # Resumable: skips recalibration if byol_model_best_preciseBN.pt already
-# exists, skips extraction if labelled_train_projections.npy already
-# exists under data/byol_preciseBN/, and skips the whole task if its own
-# rankme_rows/<key>.csv already exists.
+# exists; skips extraction only if EVERY expected file under
+# data/byol_preciseBN/ already exists -- the 6 base arrays, PLUS the
+# aug-view array when needs_aug=1 (fixed 2026-12-08: checking only
+# labelled_train_projections.npy let labelfix_fold2_sw0.05_f0.05 report
+# "[SKIP extract]" and silently never produce its aug file, because an
+# earlier manual, non-aug dry-check had already written the base arrays
+# -- see claude/handover-nested-cv.md); skips the whole task if its own
+# rankme_rows/<key>.csv already exists. Re-running extract_cv_projections.py
+# when only the aug file is missing is safe and cheap: that script has its
+# own internal per-file skip logic (clean vs aug extraction are each
+# independently resumable there), so it backfills just the missing piece
+# rather than redoing or overwriting the already-correct base arrays.
 #
 # TWO-PASS CAVEAT: the 20 "sw0_fold<i>_f<F>" (F != 1) secondary entries
 # depend on that SAME fold's "sw0_fold<i>_f1" primary entry having
@@ -178,9 +187,30 @@ else
 fi
 
 # ── 2. re-extract into data/byol_preciseBN/ ─────────────────────────────
-EXTRACTED="${FOLD_DIR}/data/byol_preciseBN/labelled_train_projections.npy"
-if [ -f "${EXTRACTED}" ]; then
-    echo "[SKIP extract] ${EXTRACTED} already exists"
+EXTRACT_DIR="${FOLD_DIR}/data/byol_preciseBN"
+EXTRACTED="${EXTRACT_DIR}/labelled_train_projections.npy"
+EXPECTED_EXTRACT_FILES=(
+    "${EXTRACT_DIR}/train_index.npy"
+    "${EXTRACT_DIR}/labelled_train_projections.npy"
+    "${EXTRACT_DIR}/labelled_train_encodings.npy"
+    "${EXTRACT_DIR}/test_projections.npy"
+    "${EXTRACT_DIR}/test_encodings.npy"
+    "${EXTRACT_DIR}/test_index.npy"
+)
+if [ "${NEEDS_AUG}" = "1" ]; then
+    EXPECTED_EXTRACT_FILES+=("${EXTRACT_DIR}/labelled_train_projections_aug-quart_ext_nonoise.npy")
+fi
+
+EXTRACTION_COMPLETE=1
+for _f in "${EXPECTED_EXTRACT_FILES[@]}"; do
+    if [ ! -f "${_f}" ]; then
+        EXTRACTION_COMPLETE=0
+        break
+    fi
+done
+
+if [ "${EXTRACTION_COMPLETE}" = "1" ]; then
+    echo "[SKIP extract] all ${#EXPECTED_EXTRACT_FILES[@]} expected file(s) already exist under ${EXTRACT_DIR}"
 else
     CMD_EXTRACT=(python scripts/extract_cv_projections.py
         --run-dir "${RUN_DIR}"
@@ -201,11 +231,9 @@ else
             exit 1
         fi
         "${CMD_EXTRACT[@]}"
-        [ -f "${EXTRACTED}" ] || { echo "ERROR: ${EXTRACTED} missing after extract_cv_projections.py" >&2; exit 1; }
-        if [ "${NEEDS_AUG}" = "1" ]; then
-            AUG_FILE="${FOLD_DIR}/data/byol_preciseBN/labelled_train_projections_aug-quart_ext_nonoise.npy"
-            [ -f "${AUG_FILE}" ] || { echo "ERROR: ${AUG_FILE} missing after extract_cv_projections.py" >&2; exit 1; }
-        fi
+        for _f in "${EXPECTED_EXTRACT_FILES[@]}"; do
+            [ -f "${_f}" ] || { echo "ERROR: ${_f} missing after extract_cv_projections.py" >&2; exit 1; }
+        done
     fi
 fi
 

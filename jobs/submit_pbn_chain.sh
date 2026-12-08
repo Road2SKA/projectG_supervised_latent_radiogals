@@ -51,7 +51,7 @@ mkdir -p outputs/logs/nested_v1/prod_knn_rf_pbn
 # ── Supervised: no BYOL dependency at all, instant copy, not a job ─────────
 python scripts/reuse_supervised_pbn.py \
     --old-prod-dir "${PERSIST_DIR}/outputs/production_nested_seed2" \
-    --new-prod-dir "${PERSIST_DIR}/outputs/production_nested_seed2_pbn"
+    --new-prod-dir "${PERSIST_DIR}/outputs/final_classifiers"
 
 # ── sanity check: every tuningview_fold<i> index must be in the
 #    "independent" list -- grid_heads/grid_knnrf below only wait on
@@ -118,8 +118,8 @@ echo "# after recal_indep (${JOB_RECAL_INDEP}) AND recal_dep (${JOB_RECAL_DEP}):
 echo "python scripts/merge_rankme_csv.py --rows-dir outputs/logs/nested_v1/preciseBN/rankme_rows --out-csv outputs/logs/nested_v1/preciseBN/rankme_summary.csv"
 echo
 echo "# after select (${JOB_SELECT}):"
-echo "python scripts/compare_pbn_selection.py --old-dir outputs/grids_nested_seed2 --new-dir outputs/grids_nested_seed2_pbn --out-csv outputs/logs/nested_v1/select_pbn/pbn_selection_diff.csv"
+echo "python scripts/compare_pbn_selection.py --old-dir outputs/grids_nested_seed2 --new-dir outputs/grid_classifiers/selection --out-csv outputs/logs/nested_v1/select_pbn/pbn_selection_diff.csv"
 echo
 echo "# after prod_heads (${JOB_PROD_HEADS}) AND prod_knnrf (${JOB_PROD_KNNRF}):"
-echo "python scripts/check_nested_production.py --prod-dir ${PERSIST_DIR}/outputs/production_nested_seed2_pbn --check all --expected-byol-subdir byol_preciseBN"
-echo "PERSIST_DIR=${PERSIST_DIR} python scripts/summarise_production_seed2.py --prod-dir production_nested_seed2_pbn --layout nested"
+echo "python scripts/check_nested_production.py --prod-dir ${PERSIST_DIR}/outputs/final_classifiers --check all --expected-byol-subdir byol_preciseBN"
+echo "PERSIST_DIR=${PERSIST_DIR} python scripts/summarise_production_seed2.py --prod-dir final_classifiers --layout nested"

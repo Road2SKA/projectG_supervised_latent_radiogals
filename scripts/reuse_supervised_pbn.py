@@ -1,7 +1,7 @@
 """
 reuse_supervised_pbn.py — copies the existing Supervised production results
 (outputs/production_nested_seed2/<task>/Supervised/, 35 = 7 cells x 5 folds)
-into the new precise-BN production tree (outputs/production_nested_seed2_pbn/)
+into the new precise-BN production tree (outputs/final_classifiers/)
 WITHOUT rerunning anything. Supervised (scripts/train_supervised.py) trains
 on raw images, never on BYOL embeddings, so precise-BN recalibration of the
 backbones cannot change its results -- see jobs/sbatch_prod_supervised_nested_seed2_v1.sh's
@@ -11,14 +11,14 @@ fractions/f1 already covers that case for Supervised).
 
 A full copy (shutil.copytree), not a symlink: outputs/production_nested_seed2/
 is slated to be archived later, which would break a symlink-based reuse --
-a real copy keeps outputs/production_nested_seed2_pbn/ self-contained and
+a real copy keeps outputs/final_classifiers/ self-contained and
 independent of that tree's lifetime. Refuses to touch an existing target
 rather than silently overwriting it.
 
 Usage:
     python scripts/reuse_supervised_pbn.py \\
         --old-prod-dir outputs/production_nested_seed2 \\
-        --new-prod-dir outputs/production_nested_seed2_pbn \\
+        --new-prod-dir outputs/final_classifiers \\
         [--dry-run]
 """
 import argparse
@@ -61,7 +61,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--old-prod-dir", type=Path, default=Path("outputs/production_nested_seed2"))
-    ap.add_argument("--new-prod-dir", type=Path, default=Path("outputs/production_nested_seed2_pbn"))
+    ap.add_argument("--new-prod-dir", type=Path, default=Path("outputs/final_classifiers"))
     ap.add_argument("--tasks", nargs="+", default=DEFAULT_TASKS)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()

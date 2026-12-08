@@ -255,3 +255,26 @@ def test_byol_subdir_name_override_reads_only_the_override_dir(tmp_path, monkeyp
     assert (out_dir / "val_metrics.json").exists()
     config = json.loads((out_dir / "config.json").read_text())
     assert config["byol_subdir_name"] == "byol_preciseBN"
+
+
+def test_minimal_outputs_skips_history_and_probs_keeps_metrics(fixture_dirs, tmp_path, monkeypatch):
+    monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
+    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_minimal"
+    _run(fixture_dirs, out_dir, ["--minimal-outputs", "--split-mode", "final", "--f", "1", "--eval-test"])
+
+    assert (out_dir / "config.json").exists()
+    assert (out_dir / "val_metrics.json").exists()
+    assert (out_dir / "test_metrics.json").exists()
+    assert not (out_dir / "history.json").exists()
+    assert not (out_dir / "val_probs.npy").exists()
+    assert not (out_dir / "test_probs.npy").exists()
+
+
+def test_without_minimal_outputs_still_writes_history_and_probs(fixture_dirs, tmp_path, monkeypatch):
+    monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
+    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_full"
+    _run(fixture_dirs, out_dir, ["--split-mode", "final", "--f", "1", "--eval-test"])
+
+    assert (out_dir / "history.json").exists()
+    assert (out_dir / "val_probs.npy").exists()
+    assert (out_dir / "test_probs.npy").exists()

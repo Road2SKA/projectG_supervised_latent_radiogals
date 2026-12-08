@@ -22,11 +22,30 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "jobs" / "sbatch_grid_heads_nested_seed2.sh"
-SCORING_DIR = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/hyperparameter_tuning_nested_seed2/scoring")
+SCORING_DIR = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/grid_byol/selection")
+SWEEP_RUNS_ROOT = Path(
+    "/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/hyperparameter_tuning_nested_seed2/byol_runs"
+)
 N_ARRAY_TASKS = 8
 EXPECTED_TOTAL_COMBOS = 2160
 FOLDS = [0, 1, 2, 3, 4]
 SKIP_RE = re.compile(r"^\[task \d+\] (?P<name>\S+) fold=(?P<fold>\d+)  SKIP \(")
+
+# sbatch_grid_heads_nested_seed2.sh is the ORIGINAL, never-finished,
+# all-32-config heads grid (superseded by the v1-restricted sibling before
+# it ever completed -- its own output tree, grids_nested_seed2/heads/, was
+# empty debris and removed in the 2026-12-08 outputs/ reorg). It still
+# resolves each fold's --run-dir via a glob against the 32-config BYOL
+# sweep tree, which that same reorg archived (consolidated into
+# grid_byol/tuningview/ + outputs/_archive/grid_byol_sweep_other_configs/)
+# -- so this DEAD script's DRY_RUN can no longer succeed, and never will
+# again (it will never be resubmitted). Skip this whole module rather than
+# leave a permanently-failing test for permanently-archived data; see
+# claude/archive_plan.md.
+pytestmark = pytest.mark.skipif(
+    not SWEEP_RUNS_ROOT.is_dir(),
+    reason="sweep tree archived in the 2026-12-08 outputs/ reorg -- this script is dead/superseded",
+)
 
 
 def _run_dry(task_id):

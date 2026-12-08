@@ -12,8 +12,8 @@
 
 # Per-fold model selection over the precise-BN-recalibrated tuning grids
 # (jobs/sbatch_grid_heads_nested_seed2_v1_pbn.sh ->
-# outputs/grids_nested_seed2/heads_v1_pbn/, jobs/sbatch_grid_knn_rf_nested_seed2_v1_pbn.sh
-# -> outputs/grids_nested_seed2/knn_rf_v1_pbn/), for the 10 non-Supervised
+# outputs/grid_classifiers/heads/, jobs/sbatch_grid_knn_rf_nested_seed2_v1_pbn.sh
+# -> outputs/grid_classifiers/knn_rf/), for the 10 non-Supervised
 # groups (Linear/MLP1/MLP2 x {encoder,projection}, KNN/RF x
 # {encoder,projection}) -- Supervised is excluded because it doesn't read
 # BYOL embeddings at all, so precise-BN recalibration can't change its
@@ -23,7 +23,7 @@
 #
 # Pure CSV/JSON arithmetic over already-computed val_metrics.json files --
 # no embeddings re-read, no classifiers re-fit. Writes
-# outputs/grids_nested_seed2_pbn/selection_<group>_fold<i>.json -- a NEW
+# outputs/grid_classifiers/selection/selection_<group>_fold<i>.json -- a NEW
 # sibling tree (--out-dir), never overwriting the pre-recalibration
 # outputs/grids_nested_seed2/selection_<group>_fold<i>.json files, so
 # scripts/compare_pbn_selection.py can diff the two afterwards.
@@ -43,9 +43,9 @@ cd "${REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 python scripts/select_nested_seed2.py \
-    --heads-grid-dir "${PERSIST_DIR}/outputs/grids_nested_seed2/heads_v1_pbn" \
-    --knn-rf-grid-dir "${PERSIST_DIR}/outputs/grids_nested_seed2/knn_rf_v1_pbn" \
-    --out-dir "${PERSIST_DIR}/outputs/grids_nested_seed2_pbn" \
+    --heads-grid-dir "${PERSIST_DIR}/outputs/grid_classifiers/heads" \
+    --knn-rf-grid-dir "${PERSIST_DIR}/outputs/grid_classifiers/knn_rf" \
+    --out-dir "${PERSIST_DIR}/outputs/grid_classifiers/selection" \
     --groups Linear_encoder Linear_projection MLP1_encoder MLP1_projection MLP2_encoder MLP2_projection \
              KNN_encoder KNN_projection RF_encoder RF_projection \
     ${EXTRA_ARGS:-}

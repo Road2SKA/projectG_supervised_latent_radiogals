@@ -93,6 +93,24 @@ def test_job_script_cmd_template_always_uses_split_mode_final_eval_test_save_che
 def test_dry_run_emitted_commands_use_final_split_mode_and_eval_test(script, fold):
     """Faithful (not just textual) check: actually DRY_RUN one fold and
     inspect every single emitted [CMD] line."""
+    # Both HEADS_JOB and SUPERVISED_JOB here are the ORIGINAL (non-pbn)
+    # production scripts -- superseded by sbatch_prod_heads_nested_seed2_v1_pbn.sh
+    # (already DRY_RUN-verified separately) and PROD_DIR="production_nested_seed2"
+    # (archived long before this reorg). HEADS_JOB reads
+    # outputs/grids_nested_seed2/heads_v1/'s selection, which the
+    # 2026-12-08 outputs/ reorg archived as superseded; SUPERVISED_JOB
+    # reads outputs/grids_nested_seed2/selection_Supervised_fold<i>.json,
+    # which that same reorg moved one level deeper, into
+    # grid_classifiers/selection/ (live, just no longer at this exact old
+    # loose path). Neither script will ever be resubmitted for real --
+    # skip rather than leave a permanently-failing test. See
+    # claude/archive_plan.md.
+    if not (Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/grids_nested_seed2/"
+                 "selection_Linear_encoder_fold0.json").is_file()):
+        pytest.skip("pre-pbn grids_nested_seed2/selection_<group>_fold<i>.json archived in the "
+                    "2026-12-08 outputs/ reorg -- both these non-pbn production scripts are "
+                    "dead/superseded (heads_v1/ itself may still transiently exist, empty, as a "
+                    "side effect of other DRY_RUN tests' unconditional mkdir -p)")
     env = dict(os.environ)
     env["DRY_RUN"] = "1"
     env["SLURM_ARRAY_TASK_ID"] = str(fold)

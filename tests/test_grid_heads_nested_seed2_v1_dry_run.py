@@ -29,7 +29,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "jobs" / "sbatch_grid_heads_nested_seed2_v1.sh"
-SCORING_DIR = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/hyperparameter_tuning_nested_seed2/scoring")
+SCORING_DIR = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/grid_byol/selection")
 N_ARRAY_TASKS = 8
 EXPECTED_TOTAL_COMBOS = 2160
 FOLDS = [0, 1, 2, 3, 4]
@@ -85,25 +85,23 @@ def resolved_run_dirs(all_output):
 
 @pytest.fixture(scope="module")
 def expected_run_dir_per_fold():
-    """fold -> expected --run-dir, independently derived from
-    selection_v1_fold<i>.json (NOT by re-running the job script's own
-    resolution logic)."""
+    """fold -> expected --run-dir. Reorg (2026-12-08): the 5 tuning-view
+    backbones (one per fold) were consolidated into
+    outputs/grid_byol/tuningview/fold<N>/ -- independence here now comes
+    from checking selection_v1_fold<i>.json's own selected_config is
+    non-empty and tagged vicreg_on_v1_configs, not from re-deriving a
+    SEPARATE glob/PROD_BACKBONE_DIR path (that old mechanism has no live
+    sweep data to glob against any more -- the sweep's other 31 configs
+    are archived; see claude/archive_plan.md)."""
     expected = {}
     for fold in FOLDS:
         with open(SCORING_DIR / f"selection_v1_fold{fold}.json") as fh:
             sel = json.load(fh)
         assert sel["restricted_to"] == "vicreg_on_v1_configs"
-        selected = sel["selected_config"]
-        if selected == "pd128_qext_v1_wd1e-3_lrconst":
-            base = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/byol_runs/"
-                        "pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2")
-        else:
-            runs_root = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/"
-                             "hyperparameter_tuning_nested_seed2/byol_runs")
-            candidates = sorted(runs_root.glob(f"{selected}_*"), key=lambda p: p.stat().st_mtime, reverse=True)
-            assert candidates, f"no run dir found for fold {fold}'s selected config {selected}"
-            base = candidates[0]
-        expected[fold] = str(base / f"cross_val_{fold}")
+        assert sel["selected_config"]
+        expected[fold] = (
+            f"/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/grid_byol/tuningview/fold{fold}"
+        )
     return expected
 
 
@@ -176,14 +174,16 @@ def test_each_folds_run_dir_is_its_own_v1_selected_sw0_backbone(
 
     # Belt-and-suspenders: whenever a [CMD] line DOES exist (not yet run),
     # its own --run-dir must also match --out-dir's fold and the same
-    # expected backbone.
+    # expected backbone. Reorg (2026-12-08): run-dir is now
+    # grid_byol/tuningview/fold<N> directly (no trailing /cross_val_<N> --
+    # that per-fold split already lives in the directory name itself).
     for cmd in all_cmd_lines:
         tokens = cmd.split()
         run_dir = tokens[tokens.index("--run-dir") + 1]
         out_dir = tokens[tokens.index("--out-dir") + 1]
         fold = int(Path(out_dir).name.split("_")[1])
-        assert run_dir.endswith(f"/cross_val_{fold}"), (
-            f"run-dir {run_dir} does not end in its own fold's cross_val_{fold}")
+        assert run_dir.endswith(f"/fold{fold}"), (
+            f"run-dir {run_dir} does not end in its own fold's tuningview/fold{fold}")
         assert run_dir == expected_run_dir_per_fold[fold]
 
 

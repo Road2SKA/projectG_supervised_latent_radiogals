@@ -25,7 +25,7 @@ def _build_old_tree(tmp_path, tasks_and_fs):
 def test_dry_run_plans_without_creating_anything(tmp_path):
     old_prod = _build_old_tree(tmp_path, {"fractions": ["0.05", "0.1", "0.25", "0.5", "1"],
                                            "fri_vs_frii": ["1"], "multilabel": ["1"]})
-    new_prod = tmp_path / "production_nested_seed2_pbn"
+    new_prod = tmp_path / "final_classifiers"
 
     plan = rsp.plan_copies(old_prod, new_prod, rsp.DEFAULT_TASKS)
     assert len(plan) == 3
@@ -36,7 +36,7 @@ def test_dry_run_plans_without_creating_anything(tmp_path):
 def test_apply_copies_creates_real_independent_copies_covering_all_results(tmp_path):
     old_prod = _build_old_tree(tmp_path, {"fractions": ["0.05", "0.1", "0.25", "0.5", "1"],
                                            "fri_vs_frii": ["1"], "multilabel": ["1"]})
-    new_prod = tmp_path / "production_nested_seed2_pbn"
+    new_prod = tmp_path / "final_classifiers"
 
     plan = rsp.plan_copies(old_prod, new_prod, rsp.DEFAULT_TASKS)
     created = rsp.apply_copies(plan)
@@ -57,7 +57,7 @@ def test_apply_copies_creates_real_independent_copies_covering_all_results(tmp_p
 
 def test_refuses_to_overwrite_existing_target(tmp_path):
     old_prod = _build_old_tree(tmp_path, {"fractions": ["1"], "fri_vs_frii": ["1"], "multilabel": ["1"]})
-    new_prod = tmp_path / "production_nested_seed2_pbn"
+    new_prod = tmp_path / "final_classifiers"
     (new_prod / "fractions" / "Supervised").mkdir(parents=True)
 
     with pytest.raises(FileExistsError):
@@ -66,7 +66,7 @@ def test_refuses_to_overwrite_existing_target(tmp_path):
 
 def test_errors_clearly_if_old_results_missing(tmp_path):
     old_prod = tmp_path / "production_nested_seed2"  # never populated
-    new_prod = tmp_path / "production_nested_seed2_pbn"
+    new_prod = tmp_path / "final_classifiers"
 
     with pytest.raises(FileNotFoundError):
         rsp.plan_copies(old_prod, new_prod, rsp.DEFAULT_TASKS)
@@ -74,7 +74,7 @@ def test_errors_clearly_if_old_results_missing(tmp_path):
 
 def test_main_dry_run_prints_plan_and_creates_nothing(tmp_path, capsys):
     old_prod = _build_old_tree(tmp_path, {"fractions": ["1"], "fri_vs_frii": ["1"], "multilabel": ["1"]})
-    new_prod = tmp_path / "production_nested_seed2_pbn"
+    new_prod = tmp_path / "final_classifiers"
 
     sys.argv = ["reuse_supervised_pbn.py", "--old-prod-dir", str(old_prod),
                 "--new-prod-dir", str(new_prod), "--dry-run"]

@@ -24,13 +24,13 @@
 #      have completed recalibration+extraction for every (sw, f) backbone
 #      this job's 33 task cells touch, for this fold -- a missing file here
 #      is reported by preflight_missing_files() as MISSING, not a crash.
-#   2. HEADS_GRID_DIR points at outputs/grids_nested_seed2/heads_v1_pbn (the
+#   2. HEADS_GRID_DIR points at outputs/grid_classifiers/heads (the
 #      grid rerun on recalibrated tuning backbones, jobs/sbatch_grid_heads_
 #      nested_seed2_v1_pbn.sh) instead of heads_v1 -- so the hyperparameters
 #      used here are the ones actually best for the recalibrated embeddings,
 #      not whatever was selected before recalibration.
 #   3. GRIDS_DIR (for selection_<group>_fold<i>.json) and PROD_DIR point at
-#      the NEW grids_nested_seed2_pbn/ and production_nested_seed2_pbn/
+#      the NEW grid_classifiers/selection/ and final_classifiers/
 #      trees -- production_nested_seed2/ is left untouched for audit.
 #
 # Original docstring (still accurate for everything above):
@@ -70,7 +70,7 @@
 # from.
 #
 # ALL sw (including sw=0.0) now resolve under the SAME unified tree,
-# outputs/byol_runs_nested_v1/byol_runs/<config>_sw<sw>_f<f>/ -- as of
+# outputs/final_byol/byol_runs/<config>_sw<sw>_f<f>/ -- as of
 # 2026-12-07, jobs/byol_hyperparameter_tuning/sbatch_train_sw0_nested_seed2_v1.sh
 # retrained sw=0.0/f=1 for every fold (that fold's own v1-selected config)
 # directly into this tree and extracted f in {0.05,0.1,0.25,0.5} alongside
@@ -119,11 +119,11 @@ DRY_RUN="${DRY_RUN:-0}"
 FOLD="${SLURM_ARRAY_TASK_ID}"
 BYOL_SUBDIR_NAME="byol_preciseBN"
 
-SCORING_DIR="${PERSIST_DIR}/outputs/hyperparameter_tuning_nested_seed2/scoring"
-GRIDS_DIR="${PERSIST_DIR}/outputs/grids_nested_seed2_pbn"
-HEADS_GRID_DIR="${PERSIST_DIR}/outputs/grids_nested_seed2/heads_v1_pbn"
-NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/byol_runs_nested_v1/byol_runs"
-PROD_DIR="${PERSIST_DIR}/outputs/production_nested_seed2_pbn"
+SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
+GRIDS_DIR="${PERSIST_DIR}/outputs/grid_classifiers/selection"
+HEADS_GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/heads"
+NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/final_byol/byol_runs"
+PROD_DIR="${PERSIST_DIR}/outputs/final_classifiers"
 SPLITS_DIR="${PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
 SEED=1
 
@@ -142,7 +142,7 @@ if [ -z "${BACKBONE_CONFIG}" ]; then
 fi
 echo "fold ${FOLD}: backbone_config=${BACKBONE_CONFIG}"
 
-# ── sw-string as used under byol_runs_nested_v1/ (no trailing .0 for
+# ── sw-string as used under final_byol/ (no trailing .0 for
 #    integer-valued non-zero sw -- "1.0"->"1", "10.0"->"10"; sw=0.0 passes
 #    through unchanged via the default case, matching that tree's own
 #    "..._sw0.0_f<f>" naming exactly -- see
@@ -157,7 +157,7 @@ nested_v1_sw_tag() {
 
 # ── backbone resolution -- KEEPS the backbone guard (see header comment):
 #    always f-matched, unconditionally, including at sw=0.0. ALL sw now
-#    resolve uniformly under byol_runs_nested_v1/ (see header comment --
+#    resolve uniformly under final_byol/ (see header comment --
 #    sw=0.0 was unified there on 2026-12-07, verified bit-identical to
 #    whatever the tuning grids used). sw>0 cells resolve to the
 #    _labelfix backbones (2026-12-07 early-stop-contamination fix, see
@@ -185,7 +185,7 @@ assert_backbone_matches() {
     local backbone_name
     backbone_name=$(basename "$(dirname "$(dirname "$(dirname "${RUN_DIR}")")")")
     if [[ ! "${backbone_name}" =~ _sw([0-9.]+)_f([0-9.]+)(_labelfix)?$ ]]; then
-        echo "ERROR: backbone guard: could not parse (sw, f) out of ${backbone_name} -- every backbone now lives under the uniform byol_runs_nested_v1/<config>_sw<sw>_f<f>[_labelfix]/ naming, so this should never happen" >&2
+        echo "ERROR: backbone guard: could not parse (sw, f) out of ${backbone_name} -- every backbone now lives under the uniform final_byol/<config>_sw<sw>_f<f>[_labelfix]/ naming, so this should never happen" >&2
         exit 1
     fi
     local b_sw="${BASH_REMATCH[1]}" b_f="${BASH_REMATCH[2]}"

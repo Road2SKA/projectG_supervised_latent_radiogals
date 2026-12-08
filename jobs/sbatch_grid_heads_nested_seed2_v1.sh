@@ -59,10 +59,8 @@ DRY_RUN="${DRY_RUN:-0}"
 BYOL_SUBDIR_NAME="${BYOL_SUBDIR_NAME:-byol}"
 
 SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
-SWEEP_RUNS_ROOT="${PERSIST_DIR}/outputs/hyperparameter_tuning_nested_seed2/byol_runs"
-SCORING_DIR="${PERSIST_DIR}/outputs/hyperparameter_tuning_nested_seed2/scoring"
-PROD_BACKBONE_DIR="${PERSIST_DIR}/outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2"
-PROD_RUN_NAME="pd128_qext_v1_wd1e-3_lrconst"
+TUNINGVIEW_ROOT="${PERSIST_DIR}/outputs/grid_byol/tuningview"
+SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
 GRID_DIR="${PERSIST_DIR}/outputs/grids_nested_seed2/heads_v1"
 SEED=1
 F_LABEL=1
@@ -70,9 +68,15 @@ FOLDS=(0 1 2 3 4)
 
 mkdir -p "${GRID_DIR}"
 
-# ── per-fold --run-dir: that fold's v1-selected config's sw=0/f=1 backbone,
-#    resolved fresh (mirrors select_v1_nested_seed2.py's own resolution
-#    logic, same REUSED_RUN_NAME/PROD_BACKBONE_DIR special case). ──────────
+# ── per-fold --run-dir: that fold's v1-selected config's sw=0/f=1 backbone.
+#    Reorg (2026-12-08): the 5 tuning-view backbones (one per fold -- the
+#    lrstep config for folds 0/3, the lrconst/production config for folds
+#    1/2/4) were consolidated into outputs/grid_byol/tuningview/fold<N>/,
+#    so this is now a flat per-fold lookup -- no glob against the sweep
+#    tree or PROD_BACKBONE_DIR special case needed any more (the sweep
+#    tree's other 31 configs are archived; tuningview/ already holds
+#    exactly the right backbone for each fold). SELECTED is still read
+#    purely for the provenance echo below. ─────────────────────────────────
 declare -A FOLD_RUN_DIR
 for FOLD in "${FOLDS[@]}"; do
     SELECTED=$(python3 -c "
@@ -84,16 +88,7 @@ with open('${SCORING_DIR}/selection_v1_fold${FOLD}.json') as fh:
         echo "ERROR: could not read selected_config from ${SCORING_DIR}/selection_v1_fold${FOLD}.json" >&2
         exit 1
     fi
-    if [ "${SELECTED}" = "${PROD_RUN_NAME}" ]; then
-        BASE_RUN_DIR="${PROD_BACKBONE_DIR}"
-    else
-        BASE_RUN_DIR=$(ls -dt "${SWEEP_RUNS_ROOT}/${SELECTED}_"* 2>/dev/null | head -1)
-        if [ -z "${BASE_RUN_DIR}" ]; then
-            echo "ERROR: could not find run dir matching ${SWEEP_RUNS_ROOT}/${SELECTED}_* for fold ${FOLD}" >&2
-            exit 1
-        fi
-    fi
-    FOLD_RUN_DIR[$FOLD]="${BASE_RUN_DIR}/cross_val_${FOLD}"
+    FOLD_RUN_DIR[$FOLD]="${TUNINGVIEW_ROOT}/fold${FOLD}"
     echo "fold ${FOLD}: selected_config=${SELECTED}  run-dir=${FOLD_RUN_DIR[$FOLD]}"
 done
 

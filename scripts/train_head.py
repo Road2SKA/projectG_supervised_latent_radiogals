@@ -89,6 +89,17 @@ PATIENCE = 20  # virtual epochs, counted in validation checks
 DEFAULT_DATA_DIR = Path("/users/mbredber/p3_SUPLAT/data/preprocessed/lotss")
 F_CHOICES = [0.05, 0.1, 0.25, 0.5, 1]  # matches make_val_split_cv.py's F_CHOICES
 
+# --out-dir must resolve under one of these $PERSIST_DIR/outputs/ subdirs --
+# module-level (not just a local in main()) so tests/jobs can check a new
+# job's target against the SAME list this script actually enforces,
+# instead of a second hardcoded copy that can silently drift out of sync.
+# See tests/test_pbn_job_out_dirs_allowed.py.
+ALLOWED_OUTPUT_SUBDIRS = [
+    "grids_seed1", "grids_seed1_test", "grids_seed1_regression", "grids_seed1_v2",
+    "production_seed2", "production_seed2_v2",
+    "grids_nested_seed2", "production_nested_seed2", "final_classifiers", "grid_classifiers",
+]
+
 
 def parse_args():
     ap = argparse.ArgumentParser(
@@ -176,6 +187,16 @@ def parse_args():
                          "persisted weights originally) can be backfilled with a "
                          "checkpoint by re-running with the exact args from their "
                          "own config.json, without touching any existing output file.")
+    ap.add_argument("--minimal-outputs", action="store_true", default=False,
+                    help="Skip writing history.json (per-epoch log) and "
+                         "val_probs.npy/test_probs.npy (predictions) -- only "
+                         "config.json and val_metrics.json/test_metrics.json are "
+                         "written. For grid/tuning runs, which are never reused "
+                         "after selection (only the WINNING config gets retrained "
+                         "for production), so the per-epoch history and raw "
+                         "predictions of the ~thousands of losing configs are pure "
+                         "file-count overhead. Off by default: no change to "
+                         "existing behaviour.")
     return ap.parse_args()
 
 
@@ -227,16 +248,7 @@ def main():
     # production_nested_seed2/ are the --split-mode tuning/final trees for
     # the nested-CV seed-2 scheme (tuning grid search / final chosen-config
     # runs, respectively).
-    allowed_roots = [
-        (Path(persist_dir) / "outputs" / "grids_seed1").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_seed1_test").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_seed1_regression").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_seed1_v2").resolve(),
-        (Path(persist_dir) / "outputs" / "production_seed2").resolve(),
-        (Path(persist_dir) / "outputs" / "production_seed2_v2").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_nested_seed2").resolve(),
-        (Path(persist_dir) / "outputs" / "production_nested_seed2").resolve(),
-    ]
+    allowed_roots = [(Path(persist_dir) / "outputs" / d).resolve() for d in ALLOWED_OUTPUT_SUBDIRS]
     out_dir = args.out_dir.resolve()
     if not any(_path_is_under(out_dir, root) for root in allowed_roots):
         sys.exit(f"ERROR: --out-dir must be inside one of {allowed_roots} (got: {out_dir}).")
@@ -566,11 +578,13 @@ def main():
         "class_names": class_names,
     }
 
-    with open(out_dir / "history.json", "w") as f:
-        json.dump(history, f, indent=2)
+    if not args.minimal_outputs:
+        with open(out_dir / "history.json", "w") as f:
+            json.dump(history, f, indent=2)
     with open(out_dir / "val_metrics.json", "w") as f:
         json.dump(val_metrics, f, indent=2)
-    np.save(out_dir / "val_probs.npy", val_probs_np)
+    if not args.minimal_outputs:
+        np.save(out_dir / "val_probs.npy", val_probs_np)
 
     print(f"Best virtual epoch {best_virtual_epoch}: val_macro_f1={val_metrics['val_macro_f1']:.4f}  "
           f"val_accuracy={val_metrics['val_accuracy']:.4f}")
@@ -617,7 +631,8 @@ def main():
         }
         with open(out_dir / "test_metrics.json", "w") as f:
             json.dump(test_metrics, f, indent=2)
-        np.save(out_dir / "test_probs.npy", test_probs_np)
+        if not args.minimal_outputs:
+            np.save(out_dir / "test_probs.npy", test_probs_np)
 
         print(f"Test: macro_f1={test_metrics['test_macro_f1']:.4f}  "
               f"accuracy={test_metrics['test_accuracy']:.4f}  n_test={test_metrics['n_test']}")

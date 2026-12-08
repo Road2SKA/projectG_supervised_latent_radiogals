@@ -41,7 +41,7 @@ trained on). Saves a SIBLING checkpoint; never overwrites the original.
 
 Usage:
     python scripts/recalibrate_bn.py \\
-        --run-dir outputs/byol_runs_nested_v1/byol_runs/<config>_sw<sw>_f<f>[_labelfix]/data_seed_2/training_seed_2 \\
+        --run-dir outputs/final_byol/byol_runs/<config>_sw<sw>_f<f>[_labelfix]/data_seed_2/training_seed_2 \\
         --fold <k>
 
 Writes:

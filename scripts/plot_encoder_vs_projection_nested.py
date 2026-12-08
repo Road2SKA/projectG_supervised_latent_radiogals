@@ -6,7 +6,7 @@ interval per model), but NOT reading input_comparison.csv -- nested's
 `scripts/summarise_production_seed2.py --layout nested` never calls
 write_input_comparison_csv() (see that script's main_nested(): it writes
 long.csv/means.csv/paired.csv/table_nested_<task>.tex only), so there is
-no production_nested_seed2_pbn/summary/input_comparison.csv at all.
+no final_classifiers/summary/input_comparison.csv at all.
 
 Instead, this reconstructs the SAME per-(model, input, metric) mean + 68%
 percentile interval directly from long.csv -- which, unlike v2's
@@ -93,9 +93,9 @@ def build_per_input_data(long_df, task, sw, f):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--prod-dir", default="production_nested_seed2_pbn",
+    ap.add_argument("--prod-dir", default="final_classifiers",
                      help="Name of the $PERSIST_DIR/outputs/ subdirectory whose "
-                          "summary/long.csv to plot from (default: production_nested_seed2_pbn).")
+                          "summary/long.csv to plot from (default: final_classifiers).")
     ap.add_argument("--byol-subdir", default="byol_preciseBN",
                      help="Unused by this script (long.csv never touches BYOL embeddings "
                           "directly) -- accepted for CLI consistency with the other "

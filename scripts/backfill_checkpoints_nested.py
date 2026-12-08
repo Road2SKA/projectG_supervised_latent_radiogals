@@ -1,6 +1,6 @@
 """
 backfill_checkpoints_nested.py — nested-CV sibling of backfill_checkpoints_v2.py:
-add model.pt checkpoints to already-trained production_nested_seed2_pbn
+add model.pt checkpoints to already-trained final_classifiers
 head/supervised runs, which never persisted their weights (train_head.py /
 train_supervised.py only ever keep the best state_dict in memory, evaluate
 once, then discard it).
@@ -198,13 +198,13 @@ def backfill_supervised(prod_dir, tmp_root, persist_dir, fold, force):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--prod-dir", default="production_nested_seed2_pbn",
+    ap.add_argument("--prod-dir", default="final_classifiers",
                      help="Name of the $PERSIST_DIR/outputs/ subdirectory to backfill "
-                          "(default: production_nested_seed2_pbn).")
+                          "(default: final_classifiers).")
     ap.add_argument("--byol-subdir", default="byol_preciseBN",
                      help="Fallback --byol-subdir-name value for runs whose config.json "
                           "predates that field (default: byol_preciseBN) -- every "
-                          "production_nested_seed2_pbn run has this field, so this should "
+                          "final_classifiers run has this field, so this should "
                           "never actually be used against that tree.")
     ap.add_argument("--fold", type=int, nargs="+", required=True, choices=range(5))
     ap.add_argument("--models", nargs="+", default=HEAD_MODELS + ["supervised"],

@@ -15,7 +15,7 @@
 # Production (FINAL) KNN/RF on the nested-CV seed-2 pipeline, all 5 folds
 # (one fold per array task) -- APPENDIX ONLY, sibling of
 # jobs/sbatch_prod_heads_nested_seed2_v1.sh, same backbones
-# (outputs/byol_runs_nested_v1/), but:
+# (outputs/final_byol/), but:
 #   - 4 groups (KNN/RF x encoder/projection), each with its OWN per-fold
 #     selected config from outputs/grids_nested_seed2/selection_<group>_fold<i>.json
 #     (jobs/byol_hyperparameter_tuning/sbatch_select_knn_rf_nested_seed2.sh,
@@ -40,7 +40,7 @@
 #
 # Backbone resolution/guard: IDENTICAL to
 # jobs/sbatch_prod_heads_nested_seed2_v1.sh's resolve_backbone_dir()/
-# assert_backbone_matches() (same uniform byol_runs_nested_v1/ tree, same
+# assert_backbone_matches() (same uniform final_byol/ tree, same
 # f-matched-unconditionally-including-sw=0.0 guard) -- duplicated rather
 # than imported to keep each job script runnable standalone.
 #
@@ -76,10 +76,10 @@ DRY_RUN="${DRY_RUN:-0}"
 FOLD="${SLURM_ARRAY_TASK_ID}"
 BYOL_SUBDIR_NAME="${BYOL_SUBDIR_NAME:-byol}"
 
-SCORING_DIR="${PERSIST_DIR}/outputs/hyperparameter_tuning_nested_seed2/scoring"
+SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
 GRIDS_DIR="${PERSIST_DIR}/outputs/grids_nested_seed2"
 KNN_RF_GRID_DIR="${GRIDS_DIR}/knn_rf_v1"
-NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/byol_runs_nested_v1/byol_runs"
+NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/final_byol/byol_runs"
 PROD_DIR="${PERSIST_DIR}/outputs/production_nested_seed2"
 SPLITS_DIR="${PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
 SEED=1

@@ -180,6 +180,16 @@ def test_cli_indices_independent_and_dependent_partition_the_real_95(tmp_path, m
     persist = os.environ.get("PERSIST_DIR")
     if not persist:
         pytest.skip("PERSIST_DIR not set in this environment")
+    # The recalibration job this CLI feeds (sbatch_recalibrate_bn_nested_v1.sh)
+    # already completed. Its own needs_aug lookup reads the ORIGINAL (pre-pbn)
+    # outputs/grids_nested_seed2/selection_<group>_fold<i>.json + heads_v1/
+    # grid, which the 2026-12-08 outputs/ reorg archived (superseded by the
+    # pbn tree) -- so this real-tree CLI invocation can no longer succeed,
+    # and never needs to run again. See claude/archive_plan.md.
+    if not (Path(persist) / "outputs" / "grids_nested_seed2" / "selection_Linear_encoder_fold0.json").is_file():
+        pytest.skip("pre-pbn grids_nested_seed2/selection_<group>_fold<i>.json archived in the "
+                    "2026-12-08 outputs/ reorg (heads_v1/ itself may still transiently exist, "
+                    "empty, as a side effect of other DRY_RUN tests' unconditional mkdir -p)")
     script = Path(__file__).resolve().parent.parent / "scripts" / "list_preciseBN_backbones.py"
 
     indep = subprocess.run([sys.executable, str(script), "--indices", "independent"],

@@ -39,6 +39,10 @@
 # still always passed, protecting only against a half-finished out_dir from
 # a previous timed-out attempt of that exact (config, fold).
 #
+# --minimal-outputs (train_knn_rf.py): grid configs are never reused after
+# selection -- only config.json/val_metrics.json are written, dropping
+# val_probs.npy/test_probs.npy.
+#
 # This is an APPENDIX-ONLY addition (not part of the main selection
 # pipeline's reused BYOL/head machinery) -- CPU only, no --gres=gpu.
 #
@@ -66,18 +70,20 @@ FOLD="${SLURM_ARRAY_TASK_ID}"
 BYOL_SUBDIR_NAME="byol_preciseBN"
 
 SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
-SWEEP_RUNS_ROOT="${PERSIST_DIR}/outputs/hyperparameter_tuning_nested_seed2/byol_runs"
-SCORING_DIR="${PERSIST_DIR}/outputs/hyperparameter_tuning_nested_seed2/scoring"
-PROD_BACKBONE_DIR="${PERSIST_DIR}/outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2"
-PROD_RUN_NAME="pd128_qext_v1_wd1e-3_lrconst"
-GRID_DIR="${PERSIST_DIR}/outputs/grids_nested_seed2/knn_rf_v1_pbn"
+TUNINGVIEW_ROOT="${PERSIST_DIR}/outputs/grid_byol/tuningview"
+SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
+GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/knn_rf"
 SPLITS_DIR="${SPLITS_ROOT}/cross_val_${FOLD}"
 SEED=1
 F_LABEL=1
 
 mkdir -p "${GRID_DIR}"
 
-# ── this fold's --run-dir (mirrors sbatch_grid_heads_nested_seed2_v1.sh) ──
+# ── this fold's --run-dir (mirrors sbatch_grid_heads_nested_seed2_v1.sh).
+#    Reorg (2026-12-08): flat lookup into grid_byol/tuningview/fold<N>/ --
+#    see that script's comment for why the old sweep-tree glob/
+#    PROD_BACKBONE_DIR special case is gone (tuningview/ already holds
+#    each fold's backbone's data/byol_preciseBN/ arrays too). ─────────────
 SELECTED=$(python3 -c "
 import json
 with open('${SCORING_DIR}/selection_v1_fold${FOLD}.json') as fh:
@@ -87,16 +93,7 @@ if [ -z "${SELECTED}" ]; then
     echo "ERROR: could not read selected_config from ${SCORING_DIR}/selection_v1_fold${FOLD}.json" >&2
     exit 1
 fi
-if [ "${SELECTED}" = "${PROD_RUN_NAME}" ]; then
-    BASE_RUN_DIR="${PROD_BACKBONE_DIR}"
-else
-    BASE_RUN_DIR=$(ls -dt "${SWEEP_RUNS_ROOT}/${SELECTED}_"* 2>/dev/null | head -1)
-    if [ -z "${BASE_RUN_DIR}" ]; then
-        echo "ERROR: could not find run dir matching ${SWEEP_RUNS_ROOT}/${SELECTED}_* for fold ${FOLD}" >&2
-        exit 1
-    fi
-fi
-RUN_DIR="${BASE_RUN_DIR}/cross_val_${FOLD}"
+RUN_DIR="${TUNINGVIEW_ROOT}/fold${FOLD}"
 echo "fold ${FOLD}: selected_config=${SELECTED}  run-dir=${RUN_DIR}"
 
 # ── grid definitions (MUST stay in sync with jobs/sbatch_grid_knn_rf_seed1_v2.sh
@@ -133,6 +130,7 @@ run_one() {
         --seed              "${SEED}"
         --out-dir           "${OUT_DIR}"
         --overwrite
+        --minimal-outputs
         "$@"
     )
     echo "[${N}/${TOTAL}] ${NAME} fold=${FOLD}"

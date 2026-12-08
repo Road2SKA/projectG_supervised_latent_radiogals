@@ -68,7 +68,7 @@ def test_build_per_input_data_empty_when_no_matching_rows():
 
 def test_main_writes_pdf_against_fake_prod_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
-    summary_dir = tmp_path / "outputs" / "production_nested_seed2_pbn" / "summary"
+    summary_dir = tmp_path / "outputs" / "final_classifiers" / "summary"
     summary_dir.mkdir(parents=True)
 
     df = pd.concat([_build_long_df(m) for m in pvn._MODEL_ORDER], ignore_index=True)
@@ -90,7 +90,7 @@ def test_main_errors_clearly_if_long_csv_missing(tmp_path, monkeypatch):
 
 def test_main_errors_clearly_if_no_matching_rows(tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
-    summary_dir = tmp_path / "outputs" / "production_nested_seed2_pbn" / "summary"
+    summary_dir = tmp_path / "outputs" / "final_classifiers" / "summary"
     summary_dir.mkdir(parents=True)
     _build_long_df("linear").to_csv(summary_dir / "long.csv", index=False)
 

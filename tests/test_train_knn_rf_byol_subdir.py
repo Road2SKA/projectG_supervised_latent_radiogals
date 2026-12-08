@@ -81,3 +81,35 @@ def test_override_reads_only_the_override_dir(tmp_path, monkeypatch):
     assert json.loads((out_dir / "val_metrics.json").read_text())
     config = json.loads((out_dir / "config.json").read_text())
     assert config["byol_subdir_name"] == "byol_preciseBN"
+
+
+def test_minimal_outputs_skips_val_probs_keeps_metrics(tmp_path, monkeypatch):
+    monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
+    data_dir, run_dir, splits_dir = _build_fixture(tmp_path, "byol")
+    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_minimal"
+    argv = [
+        "train_knn_rf.py",
+        "--run-dir", str(run_dir), "--byol-subdir-name", "byol",
+        "--splits-dir", str(splits_dir), "--input", "encoder",
+        "--classifier", "knn", "--k", "3", "--weights", "uniform",
+        "--seed", "1", "--data-dir", str(data_dir), "--out-dir", str(out_dir),
+        "--minimal-outputs",
+    ]
+    old_argv = sys.argv
+    sys.argv = argv
+    try:
+        train_knn_rf.main()
+    finally:
+        sys.argv = old_argv
+
+    assert (out_dir / "config.json").exists()
+    assert (out_dir / "val_metrics.json").exists()
+    assert not (out_dir / "val_probs.npy").exists()
+
+
+def test_without_minimal_outputs_still_writes_val_probs(tmp_path, monkeypatch):
+    monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
+    data_dir, run_dir, splits_dir = _build_fixture(tmp_path, "byol")
+    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_full"
+    _run(data_dir, run_dir, splits_dir, out_dir, "byol")
+    assert (out_dir / "val_probs.npy").exists()

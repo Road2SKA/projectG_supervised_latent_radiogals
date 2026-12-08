@@ -7,7 +7,7 @@ indexes into this list by SLURM_ARRAY_TASK_ID) and tests/.
   65 _labelfix backbones  -- the sw>0/fraction production backbones
                              (jobs/.../sbatch_train_final_backbones_nested_seed2_v1_labelfix.sh's
                              own 13 (sw,f) pairs x 5 folds).
-  25 sw=0.0 backbones     -- outputs/byol_runs_nested_v1/'s 5 f-values x 5 folds
+  25 sw=0.0 backbones     -- outputs/final_byol/'s 5 f-values x 5 folds
                              (never _labelfix -- sw=0 training is label-
                              independent, so the contamination fix never
                              applied to it; recalibrated anyway here since
@@ -110,7 +110,7 @@ def list_backbones(persist_dir):
     the training_seed_N-equivalent dir (NOT including cross_val_<fold>)."
     """
     persist_dir = Path(persist_dir)
-    nested_v1_root = persist_dir / "outputs" / "byol_runs_nested_v1" / "byol_runs"
+    nested_v1_root = persist_dir / "outputs" / "final_byol" / "byol_runs"
     aug_needed = _production_aug_needed_set(persist_dir)
 
     backbones = []

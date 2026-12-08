@@ -44,7 +44,7 @@ Four checks (--check all runs all four; see also --check flags):
                   (the only value possible before the flag existed), not
                   flagged, unless --expected-byol-subdir is something else.
                   Pass --expected-byol-subdir byol_preciseBN when auditing
-                  outputs/production_nested_seed2_pbn/ to catch any run
+                  outputs/final_classifiers/ to catch any run
                   that silently fell back to the un-recalibrated embeddings.
 
 Usage:
@@ -52,7 +52,7 @@ Usage:
     python scripts/check_nested_production.py --prod-dir /some/other/dir
     python scripts/check_nested_production.py --check completion
     python scripts/check_nested_production.py \\
-        --prod-dir outputs/production_nested_seed2_pbn \\
+        --prod-dir outputs/final_classifiers \\
         --check byol-subdir --expected-byol-subdir byol_preciseBN
 """
 import argparse
@@ -407,7 +407,16 @@ def main():
     args = ap.parse_args()
 
     if not args.prod_dir.is_dir():
-        sys.exit(f"ERROR: --prod-dir {args.prod_dir} does not exist")
+        # Tolerate an archived/removed --prod-dir (e.g. production_nested_seed2/
+        # packed into outputs/_archive/ once superseded by the _pbn tree) rather
+        # than hard-exiting: every check function below already does its own
+        # per-path .is_file() existence check (never raises on a missing
+        # parent directory), so completion/val-accuracy/contamination/
+        # byol-subdir all still run cleanly, just reporting everything as
+        # missing/not-found -- useful for confirming "yes, this really is
+        # fully archived" rather than refusing to even try.
+        print(f"NOTE: --prod-dir {args.prod_dir} does not exist (archived?) -- "
+              "every check below will report 0 found / all missing for that reason.")
 
     exit_code = 0
     if args.check in ("all", "completion"):

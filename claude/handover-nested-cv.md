@@ -459,6 +459,258 @@ finishes:
     from long.csv instead). All four have tests against fake trees
     (never run against real data -- none exists yet).
 
+13. Quota exhaustion and recovery (2026-12-08)
+------------------------------------------------
+jobs/sbatch_grid_heads_nested_seed2_v1_pbn.sh (job 5564406) failed all 8
+array tasks with Errno 122 (EDQUOT). The LIMITING quota is NOT the
+filesystem-wide `df -i` number (that reports ALL users on the Lustre
+backend) -- it is the GROUP file-count quota for sk036
+(`lfs quota -g sk036 /capstor/store/cscs/ska/sk036`), shared across every
+project under that group (p1_DRAGNGEN, p2_DCRECLASS, p3_SUPLAT,
+p4_RELICS), default limit 50000. p3_SUPLAT alone was using ~47700 of
+that; the group total had crept to 50417. Also note: the repo's own
+`outputs/byol_runs` is a symlink to `/capstor/scratch/cscs/mbredber/...`
+-- a DIFFERENT filesystem/quota entirely, irrelevant to this limit.
+
+Recovery, in order:
+  1. Removed jobs/sbatch_grid_heads_nested_seed2_v1_pbn.sh's partial
+     output (heads_v1_pbn/, 6943 files from the failed run) -- garbage
+     from a known-failed job, about to be fully redone anyway. This also
+     doubled as the only way to free enough inodes to even CREATE a tar
+     file (0 free inodes at the time -- every mkdir/tar attempt failed
+     with the same EDQUOT until this was done first).
+  2. Archived (tar, verify member-count == live file-count, THEN rm -rf
+     the originals -- same procedure as the 2026-12-06 quota cleanup):
+       outputs/_archive/byol_runs_nested_v1_prelabelfix_sw_gt_0.tar
+         26 dirs / 1719 files -- every pre-labelfix sw>0 backbone dir
+         under byol_runs_nested_v1/byol_runs/ (superseded by the
+         _labelfix retrain, stage 10). Every _labelfix dir and every
+         sw=0.0 dir was left untouched.
+       outputs/_archive/production_nested_seed2.tar
+         14964 files -- the WHOLE pre-pbn production tree (superseded by
+         _pbn; its Supervised results were already copied out by
+         scripts/reuse_supervised_pbn.py before this).
+     Note both tars had to be created FLAT directly under outputs/_archive/
+     (no new subdirectory) for the same free-inode-bootstrapping reason
+     as step 1 -- creating a new directory costs an inode too.
+  3. scripts/check_nested_production.py's one hard failure point (--prod-dir
+     not existing -> sys.exit) was changed to a NOTE + continue -- every
+     per-result check already tolerated missing files, so this makes the
+     script still produce a (correctly all-missing) report against an
+     archived/removed tree instead of refusing to run at all.
+  4. --minimal-outputs added to train_head.py/train_knn_rf.py: skips
+     history.json/val_probs.npy/test_probs.npy, keeps config.json +
+     val_metrics.json/test_metrics.json -- the only files
+     scripts/select_nested_seed2.py reads. model.pt was already opt-in
+     (--save-checkpoint, never passed by grid jobs) so nothing to change
+     there. Wired into sbatch_grid_heads_nested_seed2_v1_pbn.sh and
+     sbatch_grid_knn_rf_nested_seed2_v1_pbn.sh only -- NOT the production
+     job scripts, since production results ARE reused later (noise-
+     robustness, backfill-checkpoints). Cuts the heads grid's per-run
+     footprint from 4 files to 2 (~11200 -> ~6900 files for the full
+     432x5 grid).
+  Result: group file count 50417 -> 26796 (23204 free) after steps 1-2
+  alone.
+
+Second, separate bug found while verifying the recalibration array
+(5564402/5564403) and KNN/RF grid (5564407) completed cleanly despite the
+quota failure -- NOT a quota issue, pre-existed it: 94/95 precise-BN
+backbones were fully complete; labelfix_fold2_sw0.05_f0.05 (array index
+36) was missing labelled_train_projections_aug-quart_ext_nonoise.npy.
+Cause: sbatch_recalibrate_bn_nested_v1.sh's "[SKIP extract]" check only
+ever tested for labelled_train_projections.npy -- that file already
+existed from an earlier, pre-dated manual dry-check of this exact
+backbone (part of the original 4-backbone collapse-diagnosis check, done
+without --augmentation), so the real array task silently skipped
+extraction entirely and never produced the aug file needs_aug=1 actually
+required. Fixed: the skip check now verifies ALL 6 base arrays PLUS the
+aug array when needs_aug=1 before skipping -- a single missing file (even
+if everything else is present) now correctly re-triggers extraction.
+Re-running extract_cv_projections.py in that case is safe and cheap: it
+has its own internal per-file skip logic (clean vs aug extraction are
+independently resumable there), so it backfills only the missing aug
+view, never re-touching the already-correct base arrays. The stale
+rankme_rows/labelfix_fold2_sw0.05_f0.05.csv (computed from the incomplete
+extraction) and the incomplete data/byol_preciseBN/ dir for that one
+backbone were deleted (its byol_model_best_preciseBN.pt was KEPT -- its
+"preciseBN_recalibrated_from"/"preciseBN_pool_size" checkpoint fields
+confirmed it came from the real scripts/recalibrate_bn.py procedure, not
+something ad hoc). The other 3 manually-dry-checked backbones
+(labelfix_fold1_sw0.1_f1 idx 27, labelfix_fold1_sw0.5_f1 idx 28,
+sw0_fold1_f1 idx 35) were checked the same way and are all fully
+complete with correctly-provenanced checkpoints -- no further cleanup
+needed.
+
+Resubmission plan once this is confirmed: a single-task recalibration
+re-run (--array=36) first, then grid_heads_pbn (fully redone, no partial
+state left) -> select_pbn -> {prod_heads_pbn, prod_knn_rf_pbn} waiting on
+afterok of BOTH select_pbn and the index-36 recalibration task. This is
+now running: grid heads 5565866 -> select 5565867 -> {prod heads 5565868,
+prod KNN/RF 5565869}.
+
+14. RankMe merge results + paired.csv task column + input_comparison.csv for nested (2026-12-08)
+----------------------------------------------------------------------------------------------------
+While the chain above runs, three more pieces (no job touched, no file
+the running chain depends on edited):
+
+scripts/merge_rankme_csv.py run for real (95/95 rows). Mean standardized
+RankMe before -> after, by sw (encoder / projection):
+  sw=0.0  (n=25): enc 445.0 -> 442.0   proj  62.3 -> 69.2
+  sw=0.05 (n=25): enc 379.9 -> 386.3   proj  32.0 -> 54.4
+  sw=0.1  (n=25): enc 313.9 -> 330.6   proj  33.7 -> 49.8
+  sw=0.5  (n=5):  enc 397.5 -> 388.5   proj  38.6 -> 49.2
+  sw=1.0  (n=5):  enc 303.4 -> 310.0   proj  28.4 -> 31.9
+  sw=10.0 (n=5):  enc 358.5 -> 321.8   proj  23.8 -> 23.4
+  tuningview (n=5, no single sw): enc 595.7 -> 593.8   proj 62.6 -> 70.2
+0/95 backbones still show standardized RankMe < 10 (encoder or
+projection) after recalibration -- confirms recalibration resolved every
+flagged case from stage 11's scan, nothing newly collapsed either.
+
+Found and fixed a second, independent schema gap while preparing the
+next pieces (not a quota or recalibration issue): write_paired_csv_nested()'s
+"comparison" string (model/input/sw/f only) has no "task" component, so
+two different tasks sharing the same (model, input, sw, f) -- e.g. "wsup"
+and "fri_vs_frii" both at sw=0.1/f=1/encoder -- produce IDENTICAL
+comparison strings with nothing in paired.csv to tell them apart
+afterwards. Fixed by adding an explicit "task" column to every
+write_paired_csv_nested() row (scripts/summarise_production_seed2.py) --
+consumers must now filter on (comparison, metric, task) together.
+scripts/plot_forest_seed2_nested.py's _lookup() was updated to actually
+use it (previously it only detected the collision and raised; now it
+disambiguates correctly). classification_nested.ipynb's Section 4.4
+(`_v2_lookup`) had the SAME issue PLUS a second, more serious one: its
+comparison-string construction was still in v2's OLD format
+(`f"{clf} (w_sup=0.1) vs Supervised"`), which can never match ANYTHING in
+nested's paired.csv at all (not even the wrong row -- zero rows, silently
+empty plots) -- rewritten to nested's actual format plus the task filter.
+
+input_comparison.csv did not exist for the nested layout at all before
+today (main_nested() never called an equivalent of
+write_input_comparison_csv()). Added write_input_comparison_csv_nested()
+-- same two row kinds ("per_input": mean + 68% interval; "paired":
+projection vs encoder on Macro F1) and same statistics as v2's version,
+but general over every (task, model, sw, f) cell actually present
+(matching write_paired_csv_nested()'s own "general, not v2's one fixed
+cell" requirement) rather than v2's single fixed (task=wsup, f=1, sw in
+{0.0, 0.1}) cell -- nested always carries both encoder and projection as
+parallel rows already, unlike v2's pre-filtered rows. Also carries an
+explicit "task" and "f" column (v2's version needed neither, both were
+fixed constants there). Wired into main_nested(); Supervised excluded (no
+--input axis).
+
+classification_nested.ipynb patched line-level (not run -- the data these
+cells read doesn't exist until the running chain finishes):
+  - Section 3 (encoder vs projection dumbbell): now reads
+    production_nested_seed2_pbn/summary/input_comparison.csv (the new
+    file above) instead of the old v2 path, with an explicit
+    task/sw/f filter (default wsup/0.0/1 -- same comparison point the v2
+    cell plotted) added before building the per-(model,input,metric)
+    dict, since nested's input_comparison.csv is NOT pre-filtered to one
+    cell the way v2's is.
+  - Section 4 (5 cells: v2_sec41_code, v2_sec41b_code, v2_sec43_code,
+    v2_sec44_table, v2_sec44_code): each now filters explicitly on
+    input=="encoder" (a new shared `_input4 = "encoder"` set once in the
+    v2_sec4_load cell, matching v2's own main-figure input choice) in
+    addition to the existing task/model/sw/f filters -- without this,
+    nested's long/means/paired.csv (which carry both encoder and
+    projection rows per cell, unlike v2's pre-filtered rows) would
+    silently double-count both inputs together. v2_sec44_code's
+    `_v2_lookup` additionally got the comparison-string-format + task-
+    column fix described above.
+  - Section 5 (confusion matrices): `_v2_resolve_model_dir()`/
+    `_v2_load_fold_probs_labels()` rewritten for the nested
+    `<task>/<GROUP_TAG>/sw<sw>_f<f>[_labelfix]/cross_val_<i>/` layout --
+    GROUP_TAG (e.g. "Linear_encoder") already encodes model+input, so no
+    config.json probe across two candidate paths is needed (unlike v2's
+    plain-then-"_input-encoder"-suffix try); sw>0 always resolves to the
+    _labelfix suffix. Supervised resolves to task="fractions"/group
+    "Supervised" (capitalised), matching nested's own naming, same as v2's
+    own hardcoded "fractions" convention for it.
+  Every touched cell was ast.parse()-checked (syntax only, never
+  executed) and the whole notebook re-validated as JSON after each patch
+  -- same large-notebook surgical-line-edit procedure as before (never
+  json.load/dump the whole file).
+
+Tests: scripts/summarise_production_seed2.py's new task column +
+write_input_comparison_csv_nested() (6 new tests in
+tests/test_summarise_production_seed2_nested.py) and
+plot_forest_seed2_nested.py's task-aware _lookup() (existing tests'
+fixtures updated to carry a "task" column + 3 new tests in
+tests/test_plot_forest_seed2_nested.py) -- full suite 346 passed, 40
+skipped (all in tests/test_nested_seed2_v1_labelled_set_consistency.py,
+correctly skipping on the pre-labelfix backbone dirs archived in stage
+13 -- by design, not a regression) -- same 2 pre-existing unrelated
+failures ignored as always.
+
+15. allowed_roots fix for production_nested_seed2_pbn + selection diff +
+    resubmission (2026-12-08)
+----------------------------------------------------------------------
+Grid heads 5565866 and select 5565867 both succeeded (50/50
+selection_<group>_fold<i>.json written under grids_nested_seed2_pbn, .err
+empty). Prod heads 5565868 and prod KNN/RF 5565869 both FAILED
+immediately on every task: "--out-dir must be inside one of [...]" --
+production_nested_seed2_pbn had never been added to train_head.py's /
+train_knn_rf.py's / train_supervised.py's allowed_roots whitelist when
+the _pbn production tree was first designed.
+
+Fix: refactored the function-local allowed_roots list (previously
+duplicated identically inside each script's main()) into a module-level
+constant ALLOWED_OUTPUT_SUBDIRS, defined right after each script's
+F_CHOICES line, so it's importable without invoking main(). Added
+"production_nested_seed2_pbn" to the list in all three scripts
+(train_head.py, train_knn_rf.py, train_supervised.py). Confirmed
+grids_nested_seed2_pbn needs NO entry -- grep -rn "grids_nested_seed2_pbn\b"
+jobs/ scripts/ shows it's only ever a READ source (GRIDS_DIR, plural, for
+selection_<group>_fold<i>.json) or select_nested_seed2.py's own --out-dir,
+which has no allowed_roots guard at all.
+
+New regression test: tests/test_pbn_job_out_dirs_allowed.py. Pure static
+text-parsing (no subprocess, no real-cluster-data dependency) -- parses
+every jobs/*_pbn.sh script's GRID_DIR=/PROD_DIR= assignment via regex and
+asserts the extracted outputs/<subdir> is in ALLOWED_OUTPUT_SUBDIRS, plus
+a cross-script-drift check that all three scripts' lists stay identical.
+6 tests, all passing. Confirmed via an in-memory-only simulation (not a
+file write) that removing production_nested_seed2_pbn from a freshly
+imported copy of the list would have failed this test pre-fix.
+
+Selection diff (compare_pbn_selection.py, old=grids_nested_seed2,
+new=grids_nested_seed2_pbn, output: outputs/logs/nested_v1/select_pbn/
+pbn_selection_diff.csv): 41/50 selections changed overall, 0 cells scored
+on only one side. Breakdown:
+  head groups:  Linear_encoder 4/5, Linear_projection 5/5, MLP1_encoder
+                4/5, MLP1_projection 5/5, MLP2_encoder 5/5,
+                MLP2_projection 5/5  -> 28/30
+  knn/rf groups: KNN_encoder 5/5, KNN_projection 5/5, RF_encoder 3/5,
+                RF_projection 0/5  -> 13/20
+Notable: RF_projection is the only group with ZERO selection changes
+across all 5 folds after recalibration -- worth keeping in mind when
+interpreting any RF_projection production results as "unaffected by
+preciseBN" vs. the other 9 groups.
+
+Confirmed the two failed production jobs wrote nothing: file count under
+production_nested_seed2_pbn/ unchanged at 295 (matches the pre-existing
+Supervised-only copy), 0 non-Supervised test_metrics.json files found.
+One loose thread investigated and closed: an empty summary/ subdirectory
+exists there, mtime Dec 7 22:03 -- predates today's job failures, a
+harmless pre-existing artifact from an earlier session, not something
+5565868/5565869 created. No cleanup needed.
+
+DRY_RUN both production scripts across all 5 folds post-fix: prod_heads
+(990 [CMD] lines, 198/fold) and prod_knn_rf (60 [CMD] lines, 12/fold) --
+zero ERROR/"must be inside one of" lines in either, all --out-dir roots
+resolve to production_nested_seed2_pbn, all 5 folds reported "Done" per
+script. Confirmed both scripts' --output/--error log dirs
+(outputs/logs/nested_v1/prod_heads_pbn/, prod_knn_rf_pbn/) already exist
+on disk, so no mkdir -p needed before resubmission.
+
+Resubmission (no --dependency needed -- recalibration, grids, and
+selection are all already confirmed complete):
+  sbatch jobs/sbatch_prod_heads_nested_seed2_v1_pbn.sh
+  sbatch jobs/sbatch_prod_knn_rf_nested_seed2_v1_pbn.sh
+
+Tests: tests/test_pbn_job_out_dirs_allowed.py (6 new tests, described
+above).
+
 Testing
 -------
 Full suite: 213 passed (same 2 pre-existing, unrelated failures as before:
@@ -509,17 +761,33 @@ Gotchas worth knowing
 
 Next steps (not started)
 -------------------------
-- Check jobs/submit_pbn_chain.sh's chain (5564402-5564410) actually
-  completed cleanly (`sacct -j 5564402-5564410 --format=JobID,JobName,State,ExitCode`)
-  before running the three manual follow-up commands stage 12 lists.
-- Run the three manual follow-up commands (merge_rankme_csv.py,
-  compare_pbn_selection.py, the final check_nested_production.py +
-  summarise_production_seed2.py audit) once their respective jobs finish.
+- Grid heads 5565866 and select 5565867 succeeded. Prod heads 5565868 and
+  prod KNN/RF 5565869 FAILED (allowed_roots bug, fixed in stage 15) and
+  wrote nothing -- resubmit with:
+    sbatch jobs/sbatch_prod_heads_nested_seed2_v1_pbn.sh
+    sbatch jobs/sbatch_prod_knn_rf_nested_seed2_v1_pbn.sh
+  (no --dependency needed). Watch these finish before anything below.
+- Watch the group file quota (`lfs quota -g sk036 /capstor/store/cscs/ska/sk036`)
+  while the resubmitted jobs run -- was 26796/50000 with the estimated
+  remaining chain fitting comfortably as of stage 13, but other sk036
+  projects' own usage is outside this pipeline's control and could move
+  the ceiling.
+- compare_pbn_selection.py has already been run (stage 15): 41/50
+  selections changed, RF_projection notably unchanged (0/5) -- see stage
+  15 for the full breakdown. Once prod heads/KNN-RF finish, run the final
+  check_nested_production.py --check all + summarise_production_seed2.py
+  --layout nested audit -- this is what will actually EXERCISE stage 14's
+  new write_input_comparison_csv_nested()/task-column code for the first
+  time against real data; merge_rankme_csv.py has already been run
+  (stage 14, results in).
 - Once production_nested_seed2_pbn/summary/ exists: actually execute
   notebooks/classification_nested.ipynb (nbconvert --execute --inplace,
-  same convention as classification_v2.ipynb) and fix the two flagged
-  gaps in Section 3/Section 4 if those figures/tables are actually
-  needed, rather than leaving them pointed at the old v2 path.
+  same convention as classification_v2.ipynb). Sections 3/4/5 were
+  patched (stage 14) to point at the right data and filter correctly,
+  but never run -- this will be the first real check that those patches
+  actually work end to end, not just ast.parse()-clean. Section 6 (ROC/
+  PR/calibration) was explicitly left untouched/out of scope and will
+  still raise on the old v2 path if run.
 - scripts/compare_pbn_selection.py's diff output decides whether the
   pbn-recalibrated tuning grid actually picked DIFFERENT hyperparameters
   than the pre-recalibration one — worth a quick look once available,

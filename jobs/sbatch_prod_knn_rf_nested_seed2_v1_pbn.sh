@@ -19,8 +19,8 @@
 # jobs/byol_hyperparameter_tuning/sbatch_recalibrate_bn_nested_v1.sh to have
 # completed for those backbones/folds first); KNN_RF_GRID_DIR points at
 # knn_rf_v1_pbn (jobs/sbatch_grid_knn_rf_nested_seed2_v1_pbn.sh's output);
-# GRIDS_DIR (selections) and PROD_DIR point at the new grids_nested_seed2_pbn/
-# and production_nested_seed2_pbn/ trees -- production_nested_seed2/ is left
+# GRIDS_DIR (selections) and PROD_DIR point at the new grid_classifiers/selection/
+# and final_classifiers/ trees -- production_nested_seed2/ is left
 # untouched for audit.
 #
 # Original docstring (still accurate for everything else):
@@ -28,7 +28,7 @@
 # Production (FINAL) KNN/RF on the nested-CV seed-2 pipeline, all 5 folds
 # (one fold per array task) -- APPENDIX ONLY, sibling of
 # jobs/sbatch_prod_heads_nested_seed2_v1.sh, same backbones
-# (outputs/byol_runs_nested_v1/), but:
+# (outputs/final_byol/), but:
 #   - 4 groups (KNN/RF x encoder/projection), each with its OWN per-fold
 #     selected config from outputs/grids_nested_seed2/selection_<group>_fold<i>.json
 #     (jobs/byol_hyperparameter_tuning/sbatch_select_knn_rf_nested_seed2.sh,
@@ -53,7 +53,7 @@
 #
 # Backbone resolution/guard: IDENTICAL to
 # jobs/sbatch_prod_heads_nested_seed2_v1.sh's resolve_backbone_dir()/
-# assert_backbone_matches() (same uniform byol_runs_nested_v1/ tree, same
+# assert_backbone_matches() (same uniform final_byol/ tree, same
 # f-matched-unconditionally-including-sw=0.0 guard) -- duplicated rather
 # than imported to keep each job script runnable standalone.
 #
@@ -92,11 +92,11 @@ DRY_RUN="${DRY_RUN:-0}"
 FOLD="${SLURM_ARRAY_TASK_ID}"
 BYOL_SUBDIR_NAME="byol_preciseBN"
 
-SCORING_DIR="${PERSIST_DIR}/outputs/hyperparameter_tuning_nested_seed2/scoring"
-GRIDS_DIR="${PERSIST_DIR}/outputs/grids_nested_seed2_pbn"
-KNN_RF_GRID_DIR="${PERSIST_DIR}/outputs/grids_nested_seed2/knn_rf_v1_pbn"
-NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/byol_runs_nested_v1/byol_runs"
-PROD_DIR="${PERSIST_DIR}/outputs/production_nested_seed2_pbn"
+SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
+GRIDS_DIR="${PERSIST_DIR}/outputs/grid_classifiers/selection"
+KNN_RF_GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/knn_rf"
+NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/final_byol/byol_runs"
+PROD_DIR="${PERSIST_DIR}/outputs/final_classifiers"
 SPLITS_DIR="${PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
 SEED=1
 F="1"

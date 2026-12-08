@@ -63,9 +63,9 @@ source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"
 
-NESTED_V1_ROOT="${PERSIST_DIR}/outputs/byol_runs_nested_v1/byol_runs"
+NESTED_V1_ROOT="${PERSIST_DIR}/outputs/final_byol/byol_runs"
 SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
-SCORING_DIR="${PERSIST_DIR}/outputs/hyperparameter_tuning_nested_seed2/scoring"
+SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
 AUG="quart_ext_nonoise"
 
 FOLDS=(0 0 0 0 3 3 3 3)

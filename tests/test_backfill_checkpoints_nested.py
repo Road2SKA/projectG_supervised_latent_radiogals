@@ -1,5 +1,5 @@
 """Tests for scripts/backfill_checkpoints_nested.py against a tiny fake
-production_nested_seed2_pbn/-shaped tree. _run_backfill()/_verify_and_commit()
+final_classifiers/-shaped tree. _run_backfill()/_verify_and_commit()
 are monkeypatched to spy on their arguments rather than actually invoking
 train_head.py/train_supervised.py as a subprocess -- this test suite
 checks ORCHESTRATION (path resolution, arg construction, skip conditions,

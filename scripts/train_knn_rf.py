@@ -63,6 +63,17 @@ from suplat.data.label_sets import class_names_for, filter_dataset_rows, is_pure
 
 DEFAULT_DATA_DIR = Path("/users/mbredber/p3_SUPLAT/data/preprocessed/lotss")
 F_CHOICES = [0.05, 0.1, 0.25, 0.5, 1]  # matches make_val_split_cv.py's F_CHOICES
+
+# --out-dir must resolve under one of these $PERSIST_DIR/outputs/ subdirs --
+# module-level (not just a local in main()) so tests/jobs can check a new
+# job's target against the SAME list this script actually enforces,
+# instead of a second hardcoded copy that can silently drift out of sync.
+# See tests/test_pbn_job_out_dirs_allowed.py.
+ALLOWED_OUTPUT_SUBDIRS = [
+    "grids_seed1", "grids_seed1_test", "grids_seed1_regression", "grids_seed1_v2",
+    "production_seed2", "production_seed2_v2",
+    "grids_nested_seed2", "production_nested_seed2", "final_classifiers", "grid_classifiers",
+]
 # Placeholder values for config.json keys build_row_v2() reads unconditionally
 # (not real hyperparameters for KNN/RF) -- see module docstring.
 PLACEHOLDER_AUG = "off"
@@ -140,6 +151,11 @@ def parse_args():
                     help="Also evaluate on the test set (test_idx.npy, filtered by "
                          "--label-set's row mask), writing test_probs.npy / "
                          "test_metrics.json. Off by default.")
+    ap.add_argument("--minimal-outputs", action="store_true", default=False,
+                    help="Skip writing val_probs.npy/test_probs.npy (predictions) "
+                         "-- only config.json and val_metrics.json/test_metrics.json "
+                         "are written. For grid/tuning runs, never reused after "
+                         "selection. Off by default: no change to existing behaviour.")
     args = ap.parse_args()
 
     if args.classifier == "knn":
@@ -211,16 +227,7 @@ def main():
     if not persist_dir:
         sys.exit("ERROR: PERSIST_DIR environment variable is not set "
                   "(export it before running — see jobs/*.sh).")
-    allowed_roots = [
-        (Path(persist_dir) / "outputs" / "grids_seed1").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_seed1_test").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_seed1_regression").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_seed1_v2").resolve(),
-        (Path(persist_dir) / "outputs" / "production_seed2").resolve(),
-        (Path(persist_dir) / "outputs" / "production_seed2_v2").resolve(),
-        (Path(persist_dir) / "outputs" / "grids_nested_seed2").resolve(),
-        (Path(persist_dir) / "outputs" / "production_nested_seed2").resolve(),
-    ]
+    allowed_roots = [(Path(persist_dir) / "outputs" / d).resolve() for d in ALLOWED_OUTPUT_SUBDIRS]
     out_dir = args.out_dir.resolve()
     if not any(_path_is_under(out_dir, root) for root in allowed_roots):
         sys.exit(f"ERROR: --out-dir must be inside one of {allowed_roots} (got: {out_dir}).")
@@ -349,7 +356,8 @@ def main():
     }
     with open(out_dir / "val_metrics.json", "w") as f:
         json.dump(val_metrics, f, indent=2)
-    np.save(out_dir / "val_probs.npy", val_probs_np)
+    if not args.minimal_outputs:
+        np.save(out_dir / "val_probs.npy", val_probs_np)
 
     print(f"val_macro_f1={val_metrics['val_macro_f1']:.4f}  "
           f"val_accuracy={val_metrics['val_accuracy']:.4f}")
@@ -383,7 +391,8 @@ def main():
         }
         with open(out_dir / "test_metrics.json", "w") as f:
             json.dump(test_metrics, f, indent=2)
-        np.save(out_dir / "test_probs.npy", test_probs_np)
+        if not args.minimal_outputs:
+            np.save(out_dir / "test_probs.npy", test_probs_np)
 
         print(f"Test: macro_f1={test_metrics['test_macro_f1']:.4f}  "
               f"accuracy={test_metrics['test_accuracy']:.4f}  n_test={test_metrics['n_test']}")

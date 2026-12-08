@@ -1,6 +1,6 @@
 """compare_sw0_retrain_nested_seed2_v1.py — verify that
 jobs/byol_hyperparameter_tuning/sbatch_train_sw0_nested_seed2_v1.sh's
-retrained sw=0.0/f=1 backbone (outputs/byol_runs_nested_v1/) is BIT-IDENTICAL
+retrained sw=0.0/f=1 backbone (outputs/final_byol/) is BIT-IDENTICAL
 to whichever backbone outputs/grids_nested_seed2/ (score_nested_seed2.py,
 the heads/supervised/knn_rf tuning grids) already used for that fold:
   - fold 0, 3 (lrstep):  outputs/hyperparameter_tuning_nested_seed2/byol_runs/<lrstep>_<timestamp>/
@@ -25,8 +25,8 @@ import numpy as np
 import torch
 
 PERSIST = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT")
-SCORING_DIR = PERSIST / "outputs/hyperparameter_tuning_nested_seed2/scoring"
-NEW_ROOT = PERSIST / "outputs/byol_runs_nested_v1/byol_runs"
+SCORING_DIR = PERSIST / "outputs/grid_byol/selection"
+NEW_ROOT = PERSIST / "outputs/final_byol/byol_runs"
 SWEEP_RUNS_ROOT = PERSIST / "outputs/hyperparameter_tuning_nested_seed2/byol_runs"
 PROD_BACKBONE_DIR = PERSIST / "outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2"
 PROD_RUN_NAME = "pd128_qext_v1_wd1e-3_lrconst"

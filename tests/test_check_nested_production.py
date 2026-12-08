@@ -55,7 +55,7 @@ def _write_run(run_dir, *, test_metrics=True, val_accuracy=None, backbone_run_di
 
 def _backbone_path(persist_root, config, sw, f, labelfix, fold):
     suffix = "_labelfix" if labelfix else ""
-    return (persist_root / "outputs" / "byol_runs_nested_v1" / "byol_runs" /
+    return (persist_root / "outputs" / "final_byol" / "byol_runs" /
             f"{config}_sw{sw}_f{f}{suffix}" / "data_seed_2" / "training_seed_2" /
             f"cross_val_{fold}")
 
@@ -177,7 +177,7 @@ def test_contamination_does_not_flag_labelfix_backbone(tmp_path):
 # byol-subdir check
 # =============================================================================
 def test_byol_subdir_flags_mismatch_against_expected(tmp_path):
-    prod_dir = tmp_path / "production_nested_seed2_pbn"
+    prod_dir = tmp_path / "final_classifiers"
     fold = cnp.FOLDS[0]
     task, group, sw, f = "wsup", "GA", "0.1", "1"
 
@@ -189,7 +189,7 @@ def test_byol_subdir_flags_mismatch_against_expected(tmp_path):
 
 
 def test_byol_subdir_does_not_flag_matching_value(tmp_path):
-    prod_dir = tmp_path / "production_nested_seed2_pbn"
+    prod_dir = tmp_path / "final_classifiers"
     fold = cnp.FOLDS[0]
     task, group, sw, f = "wsup", "GA", "0.1", "1"
 
@@ -220,7 +220,7 @@ def test_byol_subdir_missing_field_treated_as_legacy_byol(tmp_path):
 
 
 def test_byol_subdir_covers_knn_rf_cells_too(tmp_path):
-    prod_dir = tmp_path / "production_nested_seed2_pbn"
+    prod_dir = tmp_path / "final_classifiers"
     fold = cnp.FOLDS[0]
     group, sw = "KA", "0.1"
 
@@ -243,3 +243,29 @@ def test_contamination_does_not_flag_sw0_backbone_regardless_of_suffix(tmp_path)
 
     flagged = cnp.check_contamination(prod_dir)
     assert flagged == []
+
+
+# =============================================================================
+# tolerance for an archived/removed --prod-dir
+# =============================================================================
+def test_main_tolerates_missing_prod_dir_instead_of_exiting(tmp_path, capsys):
+    """Archiving a whole production tree (e.g. production_nested_seed2/
+    once superseded by _pbn) must not make this script refuse to run --
+    it should print a NOTE and still report a clean (all-missing) result
+    for every check, not sys.exit."""
+    missing_dir = tmp_path / "archived_production_nested_seed2"
+    sys.argv = ["check_nested_production.py", "--prod-dir", str(missing_dir)]
+    with pytest.raises(SystemExit) as exc_info:
+        cnp.main()
+    assert exc_info.value.code == 0   # no contamination/byol-subdir mismatches found -> clean exit
+    out = capsys.readouterr().out
+    assert "NOTE:" in out
+    assert "does not exist" in out
+    assert "0/" in out   # completion counts all report 0 completed
+
+
+def test_check_completion_reports_all_missing_for_nonexistent_prod_dir(tmp_path):
+    missing_dir = tmp_path / "archived_production_nested_seed2"
+    results = cnp.check_completion(missing_dir)
+    assert results["heads"]["n_completed"] == 0
+    assert len(results["heads"]["missing"]) == results["heads"]["n_expected"]

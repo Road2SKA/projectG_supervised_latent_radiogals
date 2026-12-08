@@ -67,32 +67,30 @@ def nested_comparison_strings(model_key, input_, sw, f):
     return vs_sw0, vs_sup
 
 
-def _lookup(df, clf_key, row_name, input_, sw, f, vs_supervised):
+def _lookup(df, clf_key, row_name, input_, sw, f, vs_supervised, task):
     """Find the (classifier, row_name) row in `df` for one panel, for the
     nested comparison-string family. Returns None if that row is absent.
 
-    KNOWN AMBIGUITY (schema gap, not introduced here): write_paired_csv_nested()'s
-    comparison string has no "task" component at all -- only model/input/sw/f
-    -- so two DIFFERENT tasks sharing the same (model, input, sw, f) (e.g.
-    "wsup" and "fri_vs_frii" both at sw=0.1/f=1/encoder) produce IDENTICAL
-    comparison strings, and paired.csv carries no "task" column to
-    disambiguate by after the fact. If that ever actually collides on the
-    same metric name too (plausible for "Macro F1" and "F1 (FRI)"/"F1
-    (FRII)", which exist under both label sets), this raises rather than
-    silently picking .iloc[0] -- fixing the root cause would mean adding a
-    task-qualified comparison string to summarise_production_seed2.py,
-    which this preparation work is not allowed to touch."""
+    FIXED 2026-12-08 (was a known ambiguity): write_paired_csv_nested()'s
+    comparison string has no "task" component at all -- only model/input/
+    sw/f -- so two DIFFERENT tasks sharing the same (model, input, sw, f)
+    (e.g. "wsup" and "fri_vs_frii" both at sw=0.1/f=1/encoder) produce
+    IDENTICAL comparison strings. paired.csv now carries an explicit
+    "task" column (summarise_production_seed2.py, 2026-12-08) precisely so
+    callers can disambiguate -- filtering on it here, alongside
+    (comparison, metric), is what actually fixes the collision rather than
+    just detecting it. The len(sel) > 1 check below is kept as a defense-
+    in-depth sanity check, not the primary safeguard anymore."""
     met = "Macro F1" if row_name == "Macro" else f"F1 ({row_name})"
     vs_sw0, vs_sup = nested_comparison_strings(clf_key, input_, sw, f)
     comp = vs_sup if vs_supervised else vs_sw0
-    sel = df[(df["comparison"] == comp) & (df["metric"] == met)]
+    sel = df[(df["comparison"] == comp) & (df["metric"] == met) & (df["task"] == task)]
     if sel.empty:
         return None
     if len(sel) > 1:
         raise ValueError(
-            f"AMBIGUOUS paired.csv row: comparison={comp!r} metric={met!r} matches "
-            f"{len(sel)} rows (expected exactly 1) -- see _lookup()'s docstring for "
-            "why this can happen (no task column to disambiguate).")
+            f"AMBIGUOUS paired.csv row: comparison={comp!r} metric={met!r} task={task!r} "
+            f"matches {len(sel)} rows (expected exactly 1).")
     return _row_from(sel.iloc[0])
 
 
@@ -158,14 +156,14 @@ def _draw_panel(ax, data, ys, group_top_y, title, show_row_labels):
         ax.set_xlim(min(xvals) - pad, max(xvals) + pad)
 
 
-def build_forest_data(df, input_, sw, f):
+def build_forest_data(df, input_, sw, f, task):
     """Returns (data_w0, data_sup): {(clf_display, row_name): row_or_None}
-    dicts for the two panels, at one (input, sw, f) comparison point."""
+    dicts for the two panels, at one (task, input, sw, f) comparison point."""
     data_w0, data_sup = {}, {}
     for clf_key, clf_display in zip(_CLF_KEYS, _CLF_ORDER):
         for row_name in _ROW_NAMES:
-            left = _lookup(df, clf_key, row_name, input_, sw, f, vs_supervised=False)
-            right = _lookup(df, clf_key, row_name, input_, sw, f, vs_supervised=True)
+            left = _lookup(df, clf_key, row_name, input_, sw, f, vs_supervised=False, task=task)
+            right = _lookup(df, clf_key, row_name, input_, sw, f, vs_supervised=True, task=task)
             if left is None:
                 print(f"  WARNING forest plot [vs sw=0]: no row for {clf_display} / {row_name} "
                       "-- left panel row left empty")
@@ -195,17 +193,17 @@ def row_layout():
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--prod-dir", default="production_nested_seed2_pbn",
+    ap.add_argument("--prod-dir", default="final_classifiers",
                      help="Name of the $PERSIST_DIR/outputs/ subdirectory whose "
-                          "summary/paired.csv to plot (default: production_nested_seed2_pbn).")
+                          "summary/paired.csv to plot (default: final_classifiers).")
     ap.add_argument("--byol-subdir", default="byol_preciseBN",
                      help="Unused by this script (paired.csv never touches BYOL embeddings "
                           "directly) -- accepted for CLI consistency with the other "
                           "scripts/*_nested.py siblings only.")
     ap.add_argument("--task", default="wsup",
-                     help="Label only, used in the output filename -- paired.csv's comparison "
-                          "string has no task column to actually filter by (see _lookup()'s "
-                          "docstring); the (input, sw, f) combination alone selects the row.")
+                     help="Task whose comparison to plot (default: wsup) -- filters paired.csv's "
+                          "explicit 'task' column, needed to disambiguate rows since the "
+                          "'comparison' string alone (model/input/sw/f) does not encode task.")
     ap.add_argument("--input", default="encoder", choices=["encoder", "projection"],
                      help="Input whose comparison to plot (default: encoder).")
     ap.add_argument("--sw", type=float, default=0.1,
@@ -226,7 +224,7 @@ def main():
     df = pd.read_csv(paired_csv)
     df["diffs"] = df["diffs"].apply(json.loads)
 
-    data_w0, data_sup = build_forest_data(df, args.input, args.sw, args.f)
+    data_w0, data_sup = build_forest_data(df, args.input, args.sw, args.f, args.task)
     ys, group_top_y = row_layout()
 
     height = 0.22 * (max(ys) + 2) + 0.6

@@ -1,6 +1,6 @@
 """
 compare_pbn_selection.py — diffs the per-(group, fold) model selections made
-before (outputs/grids_nested_seed2/) and after (outputs/grids_nested_seed2_pbn/)
+before (outputs/grids_nested_seed2/) and after (outputs/grid_classifiers/selection/)
 precise-BN recalibration of the tuning-view backbones (see
 scripts/select_nested_seed2.py, jobs/byol_hyperparameter_tuning/
 sbatch_select_pbn_nested_seed2.sh). Pure JSON comparison -- reads
@@ -15,7 +15,7 @@ situation from "ran both, same answer".
 Usage:
     python scripts/compare_pbn_selection.py \\
         --old-dir outputs/grids_nested_seed2 \\
-        --new-dir outputs/grids_nested_seed2_pbn \\
+        --new-dir outputs/grid_classifiers/selection \\
         --out-csv outputs/logs/nested_v1/select_pbn/pbn_selection_diff.csv
 """
 import argparse
@@ -79,7 +79,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--old-dir", type=Path, default=Path("outputs/grids_nested_seed2"))
-    ap.add_argument("--new-dir", type=Path, default=Path("outputs/grids_nested_seed2_pbn"))
+    ap.add_argument("--new-dir", type=Path, default=Path("outputs/grid_classifiers/selection"))
     ap.add_argument("--groups", nargs="+", default=DEFAULT_GROUPS)
     ap.add_argument("--folds", type=int, nargs="+", default=DEFAULT_FOLDS)
     ap.add_argument("--out-csv", type=Path, default=None)
