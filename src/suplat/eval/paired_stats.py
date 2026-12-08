@@ -17,6 +17,7 @@ instead of just (1/k), accounting for that train-set overlap between folds.
 
 import numpy as np
 from scipy.stats import t as _t_dist
+from scipy.stats import wilcoxon as _wilcoxon
 
 
 def corrected_resampled_ttest(diffs, n_train, n_test):
@@ -57,6 +58,15 @@ def paired_comparison(diffs, n_train, n_test, comparison, metric):
     p-value -- same mean_d but se = sqrt(var_d / k) (no Nadeau-Bengio
     inflation). For reference only; never used for significance/Holm
     correction, which should always go through `p` (the corrected test).
+
+    Also `p_wilcoxon`: the two-sided Wilcoxon signed-rank p-value on the
+    same `diffs` (scipy.stats.wilcoxon, exact method for small/tie-free
+    samples) -- a distribution-free complement to the parametric t-test
+    above, not a replacement for it. With k=5 folds the smallest attainable
+    two-sided exact p-value is 0.0625 (2/32 of the sign/rank permutations),
+    so a non-significant p_wilcoxon at this fold count is expected and not
+    informative on its own -- report alongside `p`, not instead of it. NaN
+    if every diff is exactly zero (nothing to rank).
     """
     diffs = np.asarray(diffs, dtype=float)
     mean_d, var_d, se, t_stat, p_val, df = corrected_resampled_ttest(diffs, n_train, n_test)
@@ -81,9 +91,22 @@ def paired_comparison(diffs, n_train, n_test, comparison, metric):
     else:
         p_uncorrected = float("nan")
 
+    if np.all(diffs == 0.0):
+        # Nothing to rank -- every fold tied exactly. scipy.stats.wilcoxon's
+        # behaviour here is version-dependent (older: raises ValueError;
+        # some versions: emits a RuntimeWarning and returns a meaningless
+        # 1.0/nan via a 0/0 z-score) -- checked explicitly up front rather
+        # than relying on either.
+        p_wilcoxon = float("nan")
+    else:
+        try:
+            p_wilcoxon = float(_wilcoxon(diffs).pvalue)
+        except ValueError:
+            p_wilcoxon = float("nan")
+
     return dict(
         comparison=comparison, metric=metric, diffs=diffs,
         mean_diff=mean_d, std_diff=float(np.sqrt(var_d)),
         se_corr=se, ci_lo=ci_lo, ci_hi=ci_hi, n_pos=n_pos, p_pos=p_pos,
-        t=t_stat, p=p_val, df=df, p_uncorrected=p_uncorrected,
+        t=t_stat, p=p_val, df=df, p_uncorrected=p_uncorrected, p_wilcoxon=p_wilcoxon,
     )

@@ -1,0 +1,35 @@
+#!/bin/bash
+#SBATCH --job-name=score_nested_seed2
+#SBATCH --account=sk036
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=16G
+#SBATCH --time=00:30:00
+#SBATCH --output=/users/mbredber/p3_SUPLAT/outputs/logs/%x-%j.out
+#SBATCH --error=/users/mbredber/p3_SUPLAT/outputs/logs/%x-%j.err
+#SBATCH --partition=normal
+#SBATCH --mail-type=END
+#SBATCH --mail-user=markus.bredberg@epfl.ch
+
+# CPU-only (scikit-learn, no torch/GPU): scores the nested-CV BYOL sweep
+# via scripts/hyperparameter_sweep/score_nested_seed2.py. Moved here from
+# the login node after a direct run there got SIGKILLed (exit 137) partway
+# through fold 2 — the login node polices sustained multi-core CPU use
+# (RandomForestClassifier n_jobs=-1 over 48 cores), it's not a memory issue
+# (login node had ~500G free). --cpus-per-task=4 keeps n_jobs=-1 bounded to
+# what SLURM actually allocates.
+#
+# Default (no args): all 32 configs, but only the reused production
+# backbone ("pd128_qext_v1_wd1e-3_lrconst") has a complete data/byol/
+# extraction right now -- every other config is skipped with a [SKIP] line
+# until the rest of the sweep finishes training. Pass extra CLI args
+# through EXTRA_ARGS, e.g.:
+#   EXTRA_ARGS="--configs pd128_qext_v1_wd1e-3_lrconst" sbatch jobs/byol_hyperparameter_tuning/sbatch_score_nested_seed2.sh
+
+echo "START: $(date)"
+REPO_ROOT=/users/mbredber/p3_SUPLAT
+cd "${REPO_ROOT}"
+source /users/mbredber/p3_SUPLAT/.venv/bin/activate
+
+python scripts/hyperparameter_sweep/score_nested_seed2.py ${EXTRA_ARGS:-}
+
+echo "END: $(date)"

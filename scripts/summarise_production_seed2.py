@@ -24,6 +24,44 @@ jobs/sbatch_prod_supervised_seed2_v2.sh's output (same tree shape, just the
 grids_seed1_v2/ selection instead of grids_seed1_test/'s). Everything below
 is otherwise unchanged by --prod-dir.
 
+--layout {v2, nested} (default "v2"): "nested" summarises
+outputs/production_nested_seed2/ (jobs/sbatch_prod_{heads,supervised,knn_rf}_nested_seed2_v1.sh)
+instead -- a different enough directory shape (group names already encode
+model x input, e.g. "Linear_encoder"/"KNN_projection", rather than a
+separate per-head --input selection; sw>0 cells live under a "_labelfix"
+run-suffix; the run set is often PARTIALLY complete, not an error state)
+that it gets its own load/check/write functions (main_nested() and
+everything it calls) rather than forcing the v2 functions above to grow
+conditionals. Column/file names are kept identical where the data means
+the same thing (task, model, sw, f, fold, test_macro_f1, ... in long.csv;
+comparison, metric, mean_diff, p, p_wilcoxon, ... in paired.csv) so
+notebooks/classification_v2.ipynb will eventually only need a path change,
+not a rewrite, when it switches to the nested outputs. See main_nested()
+for the full list of ways this differs from the v2 path:
+  - "model" is parsed out of the group name (e.g. "MLP1_encoder" ->
+    model="mlp256", input="encoder") via the SAME lowercase keys as
+    suplat.display_names.DISPLAY_NAMES, not a separate --input selection
+    file -- grids_seed1_v2/selection_main.json does not apply here.
+  - sw>0 rows MUST read from a "_labelfix" backbone (the 2026-12-07 early-
+    stop-contamination fix) -- reuses
+    check_nested_production.is_prelabelfix_contaminated() and hard-exits
+    (fail loudly, not a warning) if any row violates this.
+  - Missing cells are EXPECTED (many runs are still in flight) and are
+    reported explicitly (reusing check_nested_production.check_completion()'s
+    own expected-cell enumeration and per-path listing) rather than
+    silently dropped or treated as a hard error -- means_csv_nested() warns
+    (does not exit) on an incomplete (<5-fold) group, and
+    paired_csv_nested() skips (reporting) any comparison where either side
+    isn't a complete 5-fold group.
+  - Paired comparisons are the general "every group vs Supervised at the
+    same f" and "every sw>0 vs sw=0 for the same group and f" (not v2's
+    fixed sw=0.1-at-f=1-only pair), each row carrying BOTH the Nadeau-Bengio
+    corrected paired t-test (`p`) and a Wilcoxon signed-rank p-value
+    (`p_wilcoxon`, suplat.eval.paired_stats.paired_comparison()'s new field
+    -- note the smallest attainable two-sided Wilcoxon p at 5 folds is
+    0.0625, so a non-significant p_wilcoxon here is not informative on its
+    own; report alongside `p`, never instead of it).
+
 Directory layout read (both have the SAME depth: task/X/Y/cross_val_<i>/,
 so one glob covers both):
   outputs/<prod-dir>/<task>/<model>/<run>/cross_val_<i>/test_metrics.json
@@ -124,9 +162,11 @@ from sklearn.metrics import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from suplat.data.label_sets import filter_dataset_rows, is_pure_label_set
 from suplat.display_names import DISPLAY_NAMES
 from suplat.eval.paired_stats import paired_comparison
+import check_nested_production as cnp
 
 DEFAULT_DATA_DIR = Path("/users/mbredber/p3_SUPLAT/data/preprocessed/lotss")
 N_ECE_BINS = 15
@@ -317,7 +357,7 @@ def load_rows(prod_root, persist_dir):
     return rows
 
 
-_BACKBONE_NAME_RE = re.compile(r"_sw([\d.]+)_f([\d.]+)$")
+_BACKBONE_NAME_RE = re.compile(r"_sw([\d.]+)_f([\d.]+)(?:_labelfix)?$")
 
 
 def check_backbone_consistency(rows):
@@ -538,7 +578,8 @@ def write_paired_csv(rows, persist_dir, path):
         _add(rows_sw01, rows_sup,  f"{MODEL_DISPLAY[model]} (w_sup=0.1) vs Supervised")
 
     fieldnames = ["comparison", "metric", "mean_diff", "ci_lo", "ci_hi", "n_pos",
-                  "p_pos", "diffs", "p_uncorrected", "std_diff", "se_corr", "t", "p", "df"]
+                  "p_pos", "diffs", "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr",
+                  "t", "p", "df"]
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -672,7 +713,7 @@ def write_input_comparison_csv(rows, persist_dir, path):
 
     fieldnames = ["row_type", "model", "sw", "input", "metric", "mean", "lo", "hi", "n_folds",
                   "comparison", "mean_diff", "ci_lo", "ci_hi", "n_pos", "p_pos", "diffs",
-                  "p_uncorrected", "std_diff", "se_corr", "t", "p", "df"]
+                  "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr", "t", "p", "df"]
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -756,11 +797,332 @@ def write_table_seed2_selected(means_rows, path):
     path.write_text("\n".join(lines) + "\n")
 
 
+# =============================================================================
+# NESTED LAYOUT (outputs/production_nested_seed2/) -- see module docstring's
+# "--layout" section for the full list of differences from the v2 path above.
+# =============================================================================
+_NESTED_GROUP_PREFIX_TO_MODEL = {
+    "Linear": "linear", "MLP1": "mlp256", "MLP2": "mlp512x256",
+    "KNN": "knn", "RF": "rf",
+}
+_NESTED_RUN_SUFFIX_RE = re.compile(r"^sw([\d.]+)_f[\d.]+(?:_labelfix)?$")
+
+
+def _parse_nested_group(group_name):
+    """"Linear_encoder" -> ("linear", "encoder"); "Supervised" -> ("supervised",
+    None); (None, None) if group_name isn't a recognised group dir (e.g. a
+    "_"-prefixed scratch dir)."""
+    if group_name == "Supervised":
+        return "supervised", None
+    prefix, sep, input_ = group_name.partition("_")
+    if not sep or input_ not in ("encoder", "projection"):
+        return None, None
+    model = _NESTED_GROUP_PREFIX_TO_MODEL.get(prefix)
+    if model is None:
+        return None, None
+    return model, input_
+
+
+def load_rows_nested(prod_root, persist_dir):
+    """Same row shape as load_rows() (task, model, sw, f, fold, input,
+    run_dir, test_macro_f1, ... -- see that function's docstring for what
+    each key means), but for production_nested_seed2/'s
+    <task>/<group>/<run>/cross_val_<i>/ layout -- "group" (e.g.
+    "Linear_encoder") is split into (model, input) via _parse_nested_group().
+    Only reads whatever test_metrics.json files actually exist; callers
+    report what's missing separately via check_nested_production's own
+    completion check (see main_nested()) rather than this function raising
+    or inventing placeholder rows."""
+    target_cache = _TestTargetCache(persist_dir)
+    rows = []
+    for test_metrics_path in sorted(prod_root.glob("*/*/*/cross_val_*/test_metrics.json")):
+        fold_dir = test_metrics_path.parent      # cross_val_<i>
+        y_dir = fold_dir.parent                  # "sw<sw>_f<f>[_labelfix]" or "f<f>"
+        group_dir = y_dir.parent                 # e.g. "Linear_encoder" / "Supervised"
+        task_dir = group_dir.parent              # "wsup" / "fractions" / "fri_vs_frii" / "multilabel"
+
+        model, input_ = _parse_nested_group(group_dir.name)
+        if model is None:
+            continue
+
+        with open(test_metrics_path) as f:
+            test_metrics = json.load(f)
+        config_path = fold_dir / "config.json"
+        config = json.load(open(config_path)) if config_path.exists() else {}
+
+        if model == "supervised":
+            sw = None
+        else:
+            m = _NESTED_RUN_SUFFIX_RE.match(y_dir.name)
+            sw = float(m.group(1)) if m else None
+
+        fold = int(fold_dir.name.removeprefix("cross_val_"))
+        label_set = config.get("label_set")
+        class_names = test_metrics.get("class_names")
+        probs = np.load(fold_dir / "test_probs.npy")
+        y_test, is_pure = target_cache.get(fold, label_set)
+        extra = _compute_extra_test_metrics(
+            y_test, is_pure, len(class_names), probs, test_metrics.get("test_macro_f1"),
+            context=str(fold_dir))
+
+        rows.append({
+            "task": task_dir.name, "model": model, "sw": sw, "f": config.get("f"),
+            "fold": fold, "label_set": label_set, "input": input_,
+            "run_dir": config.get("run_dir"),  # None for Supervised
+            "test_macro_f1": test_metrics.get("test_macro_f1"),
+            "test_accuracy": test_metrics.get("test_accuracy"),
+            **extra,
+            "n_test": test_metrics.get("n_test"),
+            "test_f1_per_class": test_metrics.get("test_f1_per_class"),
+            "class_names": class_names,
+        })
+    return rows
+
+
+def check_backbone_consistency_nested(rows):
+    """check_backbone_consistency()'s sw/f-match guard (identical logic,
+    reusing the SAME _BACKBONE_NAME_RE), PLUS the nested-specific rule: a
+    sw>0 row's backbone MUST be a _labelfix backbone. Reuses
+    check_nested_production.is_prelabelfix_contaminated() for that second
+    check -- the "reuse the check from check_nested_production.py"
+    contract, rather than re-deriving the pre-labelfix-contamination rule
+    here. Returns (row, reason) mismatches; never raises itself (caller
+    hard-exits, same convention as check_backbone_consistency())."""
+    problems = []
+    for r in rows:
+        run_dir = r.get("run_dir")
+        if run_dir is None:
+            continue  # Supervised -- no backbone to check
+        backbone_name = Path(run_dir).parent.parent.parent.name
+        m = _BACKBONE_NAME_RE.search(backbone_name)
+        if not m:
+            problems.append((r, f"could not parse (sw, f) out of backbone dir name {backbone_name!r}"))
+            continue
+        backbone_sw, backbone_f = float(m.group(1)), float(m.group(2))
+        if backbone_sw != r["sw"]:
+            problems.append((r, f"backbone sw={backbone_sw!r} != run sw={r['sw']!r}"))
+            continue
+        if backbone_f != r["f"]:
+            problems.append((r, f"backbone f={backbone_f!r} != run f={r['f']!r}"))
+            continue
+        contaminated = cnp.is_prelabelfix_contaminated(backbone_name)
+        if contaminated:
+            problems.append((r, f"sw={r['sw']!r} > 0 but backbone {backbone_name!r} is NOT a "
+                                 "_labelfix backbone (pre-labelfix, early-stop-contaminated)"))
+    return problems
+
+
+def write_means_csv_nested(rows, path):
+    """Like write_means_csv() (same metrics/columns), plus an explicit
+    "input" column (never redundant here -- both inputs are always
+    present as parallel groups, unlike v2's pre-filtered-to-one-input
+    rows). WARNS (does not sys.exit) on an incomplete (<5-fold) group --
+    a partially-complete nested production run is the expected state
+    while jobs are still in flight, not an error (see module docstring /
+    main_nested())."""
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r["task"], r["model"], r["sw"], r["f"], r.get("input"))].append(r)
+
+    out_rows = []
+    for (task, model, sw, f, input_), grp in sorted(
+            groups.items(), key=lambda kv: _sort_key(*kv[0][:4]) + (kv[0][4] or "",)):
+        n_folds = len(grp)
+        if n_folds != 5:
+            print(f"WARNING: task={task} model={model} input={input_} sw={sw} f={f} "
+                  f"has n_folds={n_folds} (expected 5) -- reporting mean/std over what's there.")
+        out_row = {"task": task, "model": model, "input": input_, "sw": sw, "f": f,
+                   "n_folds": n_folds}
+        for metric in MEAN_STD_METRICS:
+            vals = np.array([r[metric] for r in grp], dtype=np.float64)
+            n_valid = int(np.sum(~np.isnan(vals)))
+            if n_valid == 0:
+                out_row[f"{metric}_mean"] = float("nan")
+                out_row[f"{metric}_std"] = float("nan")
+                continue
+            out_row[f"{metric}_mean"] = float(np.nanmean(vals))
+            out_row[f"{metric}_std"] = float(np.nanstd(vals, ddof=1)) if n_valid > 1 else float("nan")
+        out_rows.append(out_row)
+
+    fieldnames = ["task", "model", "input", "sw", "f", "n_folds"]
+    for metric in MEAN_STD_METRICS:
+        fieldnames += [f"{metric}_mean", f"{metric}_std"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(out_rows)
+    return out_rows
+
+
+def write_paired_csv_nested(rows, persist_dir, path):
+    """Two comparison families (requirement: general, not v2's one fixed
+    pair), each over every (task, model, input, sw, f) cell actually
+    present:
+      - every group vs Supervised at the SAME f (Supervised has no "wsup"
+        task of its own -- its f=1 cell lives under task="fractions" -- so
+        a "wsup" cell's Supervised comparison reads the "fractions" row at
+        the same f, same convention write_paired_csv()/
+        write_table_seed2_selected() already use for v2).
+      - every sw>0 vs sw=0 for the SAME (task, model, input, f).
+    Both use _ordered_fold_metrics() unchanged (None if a cell isn't a
+    complete 0..4-fold set) -- any comparison missing either side's 5
+    folds is SKIPPED and reported (returned, and printed), never silently
+    dropped (requirement: report missing cells)."""
+    n_train_mean, n_test_mean = _mean_n_train_test(persist_dir)
+
+    by_cell = defaultdict(list)
+    for r in rows:
+        by_cell[(r["task"], r["model"], r.get("input"), r["sw"], r["f"])].append(r)
+
+    out_rows = []
+    skipped = []
+
+    def _add(key_a, key_b, comparison):
+        rows_a, rows_b = by_cell.get(key_a, []), by_cell.get(key_b, [])
+        vals_a, vals_b = _ordered_fold_metrics(rows_a), _ordered_fold_metrics(rows_b)
+        if vals_a is None or vals_b is None:
+            skipped.append((comparison, key_a, len(rows_a), key_b, len(rows_b)))
+            return
+        for metric in vals_a[0]:
+            diffs = np.array([vals_a[k][metric] - vals_b[k][metric] for k in range(5)])
+            out_rows.append(paired_comparison(diffs, n_train_mean, n_test_mean, comparison, metric))
+
+    non_sup_keys = sorted(
+        (k for k in by_cell if k[1] != "supervised" and k[3] is not None and k[4] is not None),
+        key=lambda k: (k[0], k[1], k[2] or "", k[3], k[4]),
+    )
+
+    for task, model, input_, sw, f in non_sup_keys:
+        sup_task = "fractions" if task == "wsup" else task
+        sup_key = (sup_task, "supervised", None, None, f)
+        comparison = f"{MODEL_DISPLAY[model]} ({input_}, sw={sw:g}, f={f:g}) vs Supervised"
+        _add((task, model, input_, sw, f), sup_key, comparison)
+
+    for task, model, input_, sw, f in non_sup_keys:
+        if sw == 0.0:
+            continue
+        sw0_key = (task, model, input_, 0.0, f)
+        comparison = f"{MODEL_DISPLAY[model]} ({input_}, f={f:g}): sw={sw:g} vs sw=0"
+        _add((task, model, input_, sw, f), sw0_key, comparison)
+
+    if skipped:
+        print(f"\n{len(skipped)} paired comparison(s) skipped (incomplete fold data, need 5 each):")
+        for comparison, key_a, n_a, key_b, n_b in skipped:
+            print(f"  {comparison}: {key_a}={n_a} folds, {key_b}={n_b} folds")
+
+    fieldnames = ["comparison", "metric", "mean_diff", "ci_lo", "ci_hi", "n_pos",
+                  "p_pos", "diffs", "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr",
+                  "t", "p", "df"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in out_rows:
+            out = dict(row)
+            out["diffs"] = json.dumps(out["diffs"].tolist())
+            writer.writerow(out)
+    return out_rows, skipped
+
+
+def write_tables_nested(means_rows, summary_dir):
+    """One table_nested_<task>.tex per task found in means_rows: plain
+    (model, input, sw, f, n_folds, Accuracy, F1) rows, not the bolded-
+    best-column v2 convention of write_table_seed2_selected() -- "best"
+    isn't well-defined across the heterogeneous sw/f combinations within
+    one nested task. n_folds is shown explicitly since <5 means that
+    group isn't fully trained yet (see write_means_csv_nested())."""
+    by_task = defaultdict(list)
+    for r in means_rows:
+        by_task[r["task"]].append(r)
+
+    def _cell(mean, std):
+        if np.isnan(mean):
+            return "--"
+        return f"{mean:.3f} $\\pm$ {std:.3f}"
+
+    written = []
+    for task, trows in sorted(by_task.items()):
+        lines = [
+            r"\begin{table*}",
+            r"  \centering",
+            r"\caption{Nested-CV seed-2 production test results, task="
+            rf"\texttt{{{task}}}. Values are mean~$\pm$~std across up to 5 folds "
+            r"(see n column); n below 5 means that group is not fully trained yet.}",
+            rf"\label{{tab:nested_{task}}}",
+            r"  \begin{tabular}{llcccc}",
+            r"    \toprule",
+            r"    Model & Input & $w_{\rm sup}$ & $f$ & n & Accuracy & F1 \\",
+            r"    \midrule",
+        ]
+        for r in sorted(trows, key=lambda r: (
+                MODEL_DISPLAY.get(r["model"], r["model"]), r.get("input") or "",
+                r["sw"] if r["sw"] is not None else -1.0, r["f"] if r["f"] is not None else -1.0)):
+            sw_cell = f"{r['sw']:g}" if r["sw"] is not None else "--"
+            input_cell = r.get("input") or "--"
+            acc = _cell(r["test_accuracy_mean"], r["test_accuracy_std"])
+            f1 = _cell(r["test_macro_f1_mean"], r["test_macro_f1_std"])
+            lines.append(
+                f"    {MODEL_DISPLAY.get(r['model'], r['model'])} & {input_cell} & {sw_cell} & "
+                f"{r['f']:g} & {r['n_folds']} & {acc} & {f1} \\\\")
+        lines += [r"    \bottomrule", r"  \end{tabular}", r"\end{table*}"]
+        out_path = summary_dir / f"table_nested_{task}.tex"
+        out_path.write_text("\n".join(lines) + "\n")
+        written.append(out_path)
+    return written
+
+
+def main_nested(persist_dir, prod_root, summary_dir):
+    print("=" * 70)
+    print("NESTED LAYOUT completion check (reusing check_nested_production.py)")
+    print("=" * 70)
+    completion = cnp.check_completion(prod_root)
+    cnp.print_completion(completion)
+    total_expected = sum(completion[c]["n_expected"] for c in completion)
+    total_completed = sum(completion[c]["n_completed"] for c in completion)
+    print(f"\n{total_completed}/{total_expected} total cells complete across heads+supervised+knn_rf.")
+
+    rows = load_rows_nested(prod_root, persist_dir)
+    if not rows:
+        sys.exit(f"ERROR: no test_metrics.json found under {prod_root}.")
+    print(f"\nFound {len(rows)} (task, model, input, sw, f, fold) result rows.")
+
+    problems = check_backbone_consistency_nested(rows)
+    if problems:
+        print(f"\nERROR: {len(problems)} run(s) failed the nested backbone check:")
+        for r, reason in problems:
+            print(f"  [{r['task']}/{r['model']}/input={r['input']}/sw={r['sw']}/f={r['f']}/"
+                  f"fold={r['fold']}] {reason}  (run_dir={r['run_dir']})")
+        sys.exit(f"\n{len(problems)} backbone problem(s) found -- fix before summarising "
+                  "(every sw>0 row must read a _labelfix backbone; every row's backbone "
+                  "must be pretrained at exactly that row's own (sw, f)).")
+    print("Backbone consistency check passed for all rows (sw/f match + "
+          "every sw>0 row reads a _labelfix backbone).")
+
+    write_long_csv(rows, summary_dir / "long.csv")
+    print(f"Wrote {summary_dir / 'long.csv'}")
+
+    means_rows = write_means_csv_nested(rows, summary_dir / "means.csv")
+    print(f"Wrote {summary_dir / 'means.csv'}")
+
+    paired_rows, skipped = write_paired_csv_nested(rows, persist_dir, summary_dir / "paired.csv")
+    print(f"Wrote {summary_dir / 'paired.csv'} ({len(paired_rows)} rows, "
+          f"{len(skipped)} comparison(s) skipped)")
+
+    tex_paths = write_tables_nested(means_rows, summary_dir)
+    for p in tex_paths:
+        print(f"Wrote {p}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prod-dir", default="production_seed2",
                      help="Name of the $PERSIST_DIR/outputs/ subdirectory to "
-                          "summarise, e.g. 'production_seed2_v2'.")
+                          "summarise, e.g. 'production_seed2_v2' or "
+                          "'production_nested_seed2' (with --layout nested).")
+    ap.add_argument("--layout", choices=["v2", "nested"], default="v2",
+                     help="'nested' summarises outputs/production_nested_seed2/'s "
+                          "different directory shape via main_nested() -- see module "
+                          "docstring's --layout section. Does not imply --prod-dir; "
+                          "pass both explicitly.")
     args = ap.parse_args()
 
     persist_dir = os.environ.get("PERSIST_DIR")
@@ -770,6 +1132,10 @@ def main():
     prod_root = persist_dir / "outputs" / args.prod_dir
     summary_dir = prod_root / "summary"
     summary_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.layout == "nested":
+        main_nested(persist_dir, prod_root, summary_dir)
+        return
 
     rows = load_rows(prod_root, persist_dir)
     if not rows:

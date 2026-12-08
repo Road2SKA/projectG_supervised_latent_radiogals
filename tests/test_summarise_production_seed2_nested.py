@@ -1,0 +1,257 @@
+"""Tests for scripts/summarise_production_seed2.py's nested-layout
+extension (--layout nested, main_nested() and everything it calls) against
+a small fake outputs/production_nested_seed2/-shaped tree -- never touches
+the real tree. Uses label_set="fri_vs_frii" (2 classes) throughout to keep
+the fake dataset small.
+"""
+import functools
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from sklearn.metrics import f1_score, accuracy_score
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+import summarise_production_seed2 as sps  # noqa: E402
+
+N_FOLDS = 5
+CLASS_NAMES = ["FRI", "FRII"]
+
+
+def _make_dataset(persist_root):
+    """20 images, 2 per fold's test set (fri_vs_frii pure: every row has
+    exactly one of columns 0/1 set)."""
+    n = 20
+    labels = np.zeros((n, 20), dtype=np.int8)
+    labels[::2, 0] = 1   # FRI
+    labels[1::2, 1] = 1  # FRII
+    data_dir = persist_root / "data" / "preprocessed" / "lotss"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    np.save(data_dir / "labels_filtered.npy", labels)
+
+    splits_root = persist_root / "outputs" / "data_splits" / "2"
+    for k in range(N_FOLDS):
+        split_dir = splits_root / f"cross_val_{k}"
+        split_dir.mkdir(parents=True, exist_ok=True)
+        test_idx = np.array([4 * k, 4 * k + 1], dtype=np.int64) % n
+        train_idx = np.array([i for i in range(n) if i not in test_idx], dtype=np.int64)
+        np.save(split_dir / "test_idx.npy", test_idx)
+        np.save(split_dir / "train_idx.npy", train_idx)
+    return labels
+
+
+def _backbone_dir(persist_root, config, sw, f, labelfix, fold):
+    suffix = "_labelfix" if labelfix else ""
+    return (persist_root / "outputs" / "byol_runs_nested_v1" / "byol_runs" /
+            f"{config}_sw{sw}_f{f}{suffix}" / "data_seed_2" / "training_seed_2" /
+            f"cross_val_{fold}")
+
+
+def _make_run(persist_root, labels, task, group, run_suffix, fold, f, run_dir=None,
+               y_true_override=None):
+    """Writes one cross_val_<fold>/{test_metrics,test_probs,config}.json
+    trio for (task, group, run_suffix). `f` selects which 2 rows of the
+    fake dataset are "this run's test set" (same convention as
+    _make_dataset's per-fold test_idx -- always fold's own 2 rows,
+    regardless of label fraction f, since this fake dataset is too small
+    to subset further)."""
+    out_dir = persist_root / "outputs" / "production_nested_seed2" / task / group / run_suffix / f"cross_val_{fold}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    test_idx = np.load(persist_root / "outputs" / "data_splits" / "2" / f"cross_val_{fold}" / "test_idx.npy")
+    y_true = labels[test_idx][:, :2].argmax(axis=1) if y_true_override is None else y_true_override
+
+    rng = np.random.default_rng(fold + hash(group) % 1000)
+    probs = rng.dirichlet([1, 1], size=len(y_true))
+    # nudge probs so argmax matches y_true for a deterministic, non-degenerate F1
+    for i, y in enumerate(y_true):
+        probs[i, y] += 0.5
+    probs = probs / probs.sum(axis=1, keepdims=True)
+    preds = probs.argmax(axis=1)
+
+    test_macro_f1 = float(f1_score(y_true, preds, average="macro", zero_division=0))
+    test_accuracy = float(accuracy_score(y_true, preds))
+    f1_per_class = f1_score(y_true, preds, average=None, zero_division=0,
+                             labels=[0, 1]).tolist()
+
+    with open(out_dir / "test_metrics.json", "w") as fh:
+        json.dump({
+            "test_macro_f1": test_macro_f1, "test_accuracy": test_accuracy,
+            "test_f1_per_class": f1_per_class, "n_test": len(y_true),
+            "class_names": CLASS_NAMES,
+        }, fh)
+    np.save(out_dir / "test_probs.npy", probs)
+
+    config = {"label_set": "fri_vs_frii", "f": f}
+    if run_dir is not None:
+        config["run_dir"] = str(run_dir)
+    if group not in ("Supervised",):
+        config["input"] = group.split("_")[1]
+    with open(out_dir / "config.json", "w") as fh:
+        json.dump(config, fh)
+
+
+@pytest.fixture
+def persist_root(tmp_path, monkeypatch):
+    labels = _make_dataset(tmp_path)
+    # _TestTargetCache's data_dir default is bound to the real project's
+    # data/preprocessed/lotss at class-definition time (same for every
+    # --prod-dir, by design -- see its docstring), so monkeypatching the
+    # DEFAULT_DATA_DIR module constant alone would NOT affect it (a
+    # function's default argument value, unlike a name looked up in the
+    # function body, isn't re-resolved from the module namespace per
+    # call). Replace the class itself with a data_dir-bound partial --
+    # load_rows_nested() looks up `_TestTargetCache` from the module
+    # namespace at call time, so this IS picked up.
+    fake_data_dir = tmp_path / "data" / "preprocessed" / "lotss"
+    monkeypatch.setattr(sps, "_TestTargetCache",
+                         functools.partial(sps._TestTargetCache, data_dir=fake_data_dir))
+    return tmp_path, labels
+
+
+def test_parse_nested_group():
+    assert sps._parse_nested_group("Linear_encoder") == ("linear", "encoder")
+    assert sps._parse_nested_group("MLP1_projection") == ("mlp256", "projection")
+    assert sps._parse_nested_group("MLP2_encoder") == ("mlp512x256", "encoder")
+    assert sps._parse_nested_group("KNN_encoder") == ("knn", "encoder")
+    assert sps._parse_nested_group("RF_projection") == ("rf", "projection")
+    assert sps._parse_nested_group("Supervised") == ("supervised", None)
+    assert sps._parse_nested_group("_scratch") == (None, None)
+
+
+def test_load_rows_nested_and_means_happy_path(persist_root):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        bb_sw1 = _backbone_dir(tmp_path, "cfgA", "0.1", "1", labelfix=True, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.1_f1_labelfix", fold, 1.0, run_dir=bb_sw1)
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    assert len(rows) == 5 * 3
+
+    problems = sps.check_backbone_consistency_nested(rows)
+    assert problems == []
+
+    means_rows = sps.write_means_csv_nested(rows, tmp_path / "means.csv")
+    by_key = {(r["task"], r["model"], r["input"], r["sw"], r["f"]): r for r in means_rows}
+    assert by_key[("wsup", "linear", "encoder", 0.0, 1.0)]["n_folds"] == 5
+    assert by_key[("wsup", "linear", "encoder", 0.1, 1.0)]["n_folds"] == 5
+    assert by_key[("fractions", "supervised", None, None, 1.0)]["n_folds"] == 5
+    for r in means_rows:
+        assert 0.0 <= r["test_accuracy_mean"] <= 1.0
+
+
+def test_contamination_is_caught_and_fails_loudly(persist_root):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        # sw=0.1 but backbone is NOT _labelfix -- must be flagged.
+        bad_backbone = _backbone_dir(tmp_path, "cfgA", "0.1", "1", labelfix=False, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.1_f1", fold, 1.0, run_dir=bad_backbone)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    problems = sps.check_backbone_consistency_nested(rows)
+    assert len(problems) == 5
+    assert all("NOT a _labelfix backbone" in reason for _r, reason in problems)
+
+
+def test_sw0_backbone_never_requires_labelfix(persist_root):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    assert sps.check_backbone_consistency_nested(rows) == []
+
+
+def test_means_csv_warns_but_does_not_exit_on_incomplete_group(persist_root, capsys):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(3):  # only 3/5 folds -- incomplete
+        bb = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    assert len(rows) == 3
+    means_rows = sps.write_means_csv_nested(rows, tmp_path / "means.csv")  # must not raise/exit
+    assert means_rows[0]["n_folds"] == 3
+    assert "n_folds=3 (expected 5)" in capsys.readouterr().out
+
+
+def test_paired_csv_nested_both_comparison_families(persist_root):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        bb_sw1 = _backbone_dir(tmp_path, "cfgA", "0.1", "1", labelfix=True, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.1_f1_labelfix", fold, 1.0, run_dir=bb_sw1)
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows, skipped = sps.write_paired_csv_nested(rows, tmp_path, tmp_path / "paired.csv")
+
+    comparisons = {r["comparison"] for r in out_rows}
+    assert any("vs Supervised" in c and "sw=0" in c and "sw=0.1" not in c for c in comparisons)
+    assert any("sw=0.1" in c and "vs Supervised" in c for c in comparisons)
+    assert any("sw=0.1" in c and "vs sw=0" in c for c in comparisons)
+    assert skipped == []
+
+    # every row must carry both the corrected t-test p and the Wilcoxon p
+    for r in out_rows:
+        assert "p" in r and "p_wilcoxon" in r
+        assert not np.isnan(r["p_wilcoxon"]) or np.allclose(r["diffs"], 0.0)
+
+
+def test_paired_csv_nested_reports_incomplete_comparison_as_skipped(persist_root, capsys):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+    # Supervised deliberately left incomplete (only 2/5 folds).
+    for fold in range(2):
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows, skipped = sps.write_paired_csv_nested(rows, tmp_path, tmp_path / "paired.csv")
+
+    assert len(skipped) == 1
+    assert "vs Supervised" in skipped[0][0]
+    assert out_rows == []
+    assert "comparison(s) skipped" in capsys.readouterr().out
+
+
+def test_main_nested_end_to_end_writes_all_outputs_and_reports_missing(persist_root, capsys):
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+    summary_dir = prod_root / "summary"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        _make_run(tmp_path, labels, "wsup", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+
+    summary_dir.mkdir(parents=True, exist_ok=True)  # main()'s own job, not main_nested()'s
+    sps.main_nested(tmp_path, prod_root, summary_dir)
+
+    out = capsys.readouterr().out
+    assert "NESTED LAYOUT completion check" in out
+    assert "Missing heads cells" in out  # everything else is still missing -- must be reported
+    assert (summary_dir / "long.csv").is_file()
+    assert (summary_dir / "means.csv").is_file()
+    assert (summary_dir / "paired.csv").is_file()
+    assert (summary_dir / "table_nested_wsup.tex").is_file()

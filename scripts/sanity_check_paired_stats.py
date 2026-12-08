@@ -25,7 +25,7 @@ N_FOLDS = 5
 
 MLP_SW01_DIR = PROJECT / "outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.1_f1/data_seed_2/training_seed_2"
 MLP_SW00_DIR = PROJECT / "outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2"
-SUP_DIR = PROJECT / "outputs/classifiers/supervised_noes_cv5/without_generative"
+SUP_DIR = PROJECT / "outputs/_archive/classifiers/supervised_noes_cv5/without_generative"
 
 # n_train/n_test (mean over the 5 data_seed=2 CV folds), same files/convention
 # as notebooks/classification.ipynb's "_s54_n_train"/"_s54_n_test" cell.

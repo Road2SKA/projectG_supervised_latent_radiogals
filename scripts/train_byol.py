@@ -50,6 +50,11 @@ from suplat.trainer.trainer import (byol_loss, get_warmup_lr, get_supervision_we
 from suplat.utils.plotting import fit_umap, plot_umap_single, plot_umap_outliers, plot_training_curves, plot_umap_scalar
 from suplat.utils.class_weights import compute_sample_weights, compute_class_weights, LABEL_COLS, TIERS
 
+# scripts/ (this file's own directory) is on sys.path[0] automatically when
+# run as `python scripts/train_byol.py` -- same convention
+# scripts/merge_rankme_csv.py relies on for its own scripts/-local import.
+from recalibrate_bn import reset_and_enable_cumulative_bn
+
 # Check device availability
 if torch.cuda.is_available():
     print("using gpu")
@@ -70,6 +75,11 @@ def parse_args():
                     help="Random seed for data split (if default (None), uses --training-seed)")
     ap.add_argument("--cross-val", action="store_true", default=False,
                     help="Run 5-fold cross-validation instead of a single 70/30 train/test split")
+    ap.add_argument("--fold", type=int, default=None, choices=[0, 1, 2, 3, 4],
+                    help="With --cross-val, train/write only this one fold (same KFold "
+                         "split as the unrestricted run) instead of all 5 -- lets "
+                         "different folds use different hyperparameters across separate "
+                         "invocations. Ignored without --cross-val.")
 
     # Data configuration
     ap.add_argument("--data-dir", type=Path,
@@ -107,6 +117,21 @@ def parse_args():
                          "Controls spread via w = 1 + strength*(raw_normalized - 1).")
     ap.add_argument("--f-label", type=float, default=1.0,
                     help="Fraction of training split that receives labels (default: 1.0 = fully supervised)")
+    ap.add_argument("--labelled-pool-restrict-file", type=Path, default=None,
+                    help="Optional path to an .npy file of dataset-level indices (e.g. "
+                         "train_final_idx_f{f}.npy). When given, ONLY images in this file "
+                         "ever expose their label to the supervised friend loss during "
+                         "pretraining -- images that are part of the (unchanged) --f-label "
+                         "stratified labelled pool but NOT in this file (e.g. an "
+                         "earlystop_final split carved out of that same pool) are routed "
+                         "through as pixels-only (unlabelled), exactly like test images "
+                         "already are. labelled_train_idx_f{f}.npy / the embeddings "
+                         "extracted for it are UNCHANGED either way -- this only restricts "
+                         "which samples' labels reach the friend loss during training. "
+                         "Fixes early-stop contamination: without this, a head that later "
+                         "early-stops on earlystop_final sees labels this checkpoint was "
+                         "already pretrained to separate. Default: None (unchanged "
+                         "behaviour -- the whole --f-label pool is friend-loss-eligible).")
     ap.add_argument("--supervision-weight", type=float, default=1.0,
                     help="Weight for supervised pairing loss (default: 1.0). Only applicable if loss_mode is 'both'.")
     ap.add_argument("--supervision-weight-schedule", type=str, default="constant",
@@ -206,6 +231,19 @@ def parse_args():
     ap.add_argument("--no-timestamp", action="store_true", default=False,
                     help="Omit timestamp from run dir; use seed subdir instead (for reproducible paths).")
 
+    ap.add_argument("--no-precise-bn", action="store_true", default=False,
+                    help="Disable the end-of-training precise-BN recalibration step "
+                         "(enabled by default -- see scripts/recalibrate_bn.py's module "
+                         "docstring for why: eval-mode BatchNorm running stats can drift "
+                         "away from the learned weights during training, especially at "
+                         "sw>0, and the per-epoch [COLLAPSE CHECK] below never catches it "
+                         "since it runs on a live train-mode batch. With this on (default), "
+                         "the saved byol_model_best.pt is the AS-TRAINED checkpoint "
+                         "unchanged, a SIBLING byol_model_best_preciseBN.pt is written with "
+                         "recalibrated BN stats, and all data/byol/*.npy embeddings below "
+                         "are extracted from the RECALIBRATED model -- eliminating this bug "
+                         "for every new run by default.")
+
     return ap.parse_args()
 
 # =============================================================================
@@ -238,6 +276,9 @@ USE_COMPILE = args.compile
 # Dataset configuration
 DATASET_NAME = args.dataset
 F_LABEL = args.f_label
+LABELLED_POOL_RESTRICT_IDX = (
+    np.load(args.labelled_pool_restrict_file) if args.labelled_pool_restrict_file else None
+)
 CLASS_WEIGHT_MODE     = args.class_weight_mode
 CLASS_WEIGHT_STRENGTH = args.class_weight_strength
 
@@ -288,7 +329,16 @@ _timestamp = datetime.now().strftime('%Y%m%d_%H%M')
 if args.run_name:
     if args.no_timestamp:
         OUTPUT_DIR = BYOL_RUNS_DIR / args.run_name / f"data_seed_{DATA_SEED}" / f"training_seed_{TRAINING_SEED}"
-        _complete_marker = 'cv_summary.json' if args.cross_val else 'status.json'
+        if args.cross_val and args.fold is not None:
+            # --fold restricts this invocation to one fold, so the aggregate
+            # cv_summary.json (written across all 5 folds -- see below) isn't
+            # a valid completion marker here: a sibling invocation for a
+            # DIFFERENT fold under this same run_name (common when two folds
+            # pick the same hyperparameter config) may have already written
+            # one. Check that one fold's own checkpoint instead.
+            _complete_marker = f'cross_val_{args.fold}/byol_model_best.pt'
+        else:
+            _complete_marker = 'cv_summary.json' if args.cross_val else 'status.json'
         if (OUTPUT_DIR / _complete_marker).exists():
             print(f"[SKIP] Run already complete ({_complete_marker} exists): {OUTPUT_DIR}")
             _sys.exit(0)
@@ -1047,6 +1097,34 @@ def _build_split_datasets_and_loaders(train_idx, test_idx, nw):
     elif CLASS_WEIGHT_MODE is not None and F_LABEL == 0.0:
         print("WARNING: --class-weight-mode has no effect when F_LABEL=0 (no labelled samples).")
 
+    # ── restrict which labelled images' LABEL reaches the supervised friend
+    #    loss during PRETRAINING (nested-CV "final" retrain fix -- see
+    #    --labelled-pool-restrict-file help: without this, earlystop_final
+    #    images -- a subset of this same --f-label pool -- are fully label-
+    #    exposed here, so a head that later early-stops on earlystop_final
+    #    sees labels the checkpoint already learned to separate). Does NOT
+    #    change labelled_train_idx_f{f}.npy or train_extract_loader_s's rows
+    #    -- those still cover the WHOLE --f-label pool, unchanged -- only
+    #    the TRAINING loader's composition changes. ─────────────────────────
+    if LABELLED_POOL_RESTRICT_IDX is not None and train_lab_ds_s is not None:
+        friend_eligible = np.isin(lab_train_idx, LABELLED_POOL_RESTRICT_IDX)
+        n_excluded = int((~friend_eligible).sum())
+        print(f"  Friend-loss-eligible (labelled-pool-restrict): "
+              f"{int(friend_eligible.sum())}/{len(friend_eligible)} "
+              f"({n_excluded} routed through as pixels-only unlabelled)")
+        if n_excluded > 0:
+            lab_df_eligible = pd.DataFrame(sup_lab_labels_s[friend_eligible])
+            train_lab_ds_for_loss = BYOLSupDataset(
+                tags_data=lab_df_eligible, img_data=lab_images_s[friend_eligible],
+                transform=byol_strong_aug, friend_transform=byol_strong_aug,
+                weightfunc=WEIGHTING_FUNC)
+            if getattr(train_lab_ds_s, "sample_weights", None) is not None:
+                train_lab_ds_for_loss.sample_weights = train_lab_ds_s.sample_weights[friend_eligible]
+            excluded_unlab_ds = UnlabelledBYOLDataset(
+                lab_images_s[~friend_eligible], transform=byol_strong_aug)
+            _train_combined_s = ConcatDataset(
+                [train_lab_ds_for_loss, excluded_unlab_ds, train_unlab_ds_s, test_unlab_ds_s])
+
     train_loader_s = DataLoader(_train_combined_s, batch_size=BATCH_SIZE, shuffle=True,
                                 drop_last=True, num_workers=nw, pin_memory=use_cuda,
                                 collate_fn=byol_collate_fn)
@@ -1087,6 +1165,25 @@ def _build_split_datasets_and_loaders(train_idx, test_idx, nw):
     )
 
 
+def _save_or_verify_split(path, array):
+    """Write a split index file, or verify it matches if one already exists.
+
+    Split files are shared across every run at a given data-seed (see
+    SPLITS_DIR), so concurrent sweep configs must never silently clobber
+    each other's splits with a different result — if a file is already
+    there, the newly computed split must be identical to it.
+    """
+    if path.exists():
+        existing = np.load(path)
+        assert np.array_equal(existing, array), (
+            f"Existing split file {path} does not match the newly computed "
+            f"split (shapes {existing.shape} vs {array.shape}). Refusing to "
+            f"overwrite — this would mean two runs disagree on the data split."
+        )
+    else:
+        np.save(path, array)
+
+
 _nw = NUM_WORKERS if use_cuda else 0
 print("\nCreating datasets...")
 print(f"  Augmentation: {args.augmentation}")
@@ -1101,10 +1198,10 @@ if not CROSS_VAL:
 
     _split = _build_split_datasets_and_loaders(train_idx, test_idx, _nw)
 
-    np.save(SPLITS_DIR / 'train_idx.npy', train_idx)
-    np.save(SPLITS_DIR / 'test_idx.npy',  test_idx)
-    np.save(SPLITS_DIR / f'labelled_train_idx_f{_f_str}.npy',   _split['labelled_train_idx'])
-    np.save(SPLITS_DIR / f'unlabelled_train_idx_f{_f_str}.npy', _split['unlabelled_train_idx'])
+    _save_or_verify_split(SPLITS_DIR / 'train_idx.npy', train_idx)
+    _save_or_verify_split(SPLITS_DIR / 'test_idx.npy',  test_idx)
+    _save_or_verify_split(SPLITS_DIR / f'labelled_train_idx_f{_f_str}.npy',   _split['labelled_train_idx'])
+    _save_or_verify_split(SPLITS_DIR / f'unlabelled_train_idx_f{_f_str}.npy', _split['unlabelled_train_idx'])
 
     # Expose globals expected by the downstream loop (non-CV path only)
     train_images         = _split['train_images']
@@ -1165,6 +1262,8 @@ else:
     _items = []
 
     for _fi, (_fold_train_idx, _fold_test_idx) in enumerate(kf.split(all_idx)):
+        if args.fold is not None and _fi != args.fold:
+            continue
         print(f"\n{'='*70}")
         print(f"CROSS-VALIDATION FOLD {_fi + 1}/{CV_N_FOLDS}")
         print(f"{'='*70}")
@@ -1185,12 +1284,12 @@ else:
         # Save fold-specific split indices
         _fold_splits_dir = SPLITS_DIR / f'cross_val_{_fi}'
         _fold_splits_dir.mkdir(exist_ok=True)
-        np.save(_fold_splits_dir / 'train_idx.npy', _fold_train_idx)
-        np.save(_fold_splits_dir / 'test_idx.npy',  _fold_test_idx)
-        np.save(_fold_splits_dir / f'labelled_train_idx_f{_f_str}.npy',
-                _split['labelled_train_idx'])
-        np.save(_fold_splits_dir / f'unlabelled_train_idx_f{_f_str}.npy',
-                _split['unlabelled_train_idx'])
+        _save_or_verify_split(_fold_splits_dir / 'train_idx.npy', _fold_train_idx)
+        _save_or_verify_split(_fold_splits_dir / 'test_idx.npy',  _fold_test_idx)
+        _save_or_verify_split(_fold_splits_dir / f'labelled_train_idx_f{_f_str}.npy',
+                              _split['labelled_train_idx'])
+        _save_or_verify_split(_fold_splits_dir / f'unlabelled_train_idx_f{_f_str}.npy',
+                              _split['unlabelled_train_idx'])
 
         print(f"\n{'='*70}")
         print(f"DATA LOADED — fold {_fi + 1}/{CV_N_FOLDS}")
@@ -1326,6 +1425,50 @@ for _item in _items:
                              suffix="", loss_mode="both")
 
     # =========================================================================
+    # PRECISE-BN RECALIBRATION (default on -- see --no-precise-bn help and
+    # scripts/recalibrate_bn.py's module docstring). Mutates `model` IN PLACE
+    # (BatchNorm running stats only, no weight change) so every extraction
+    # call below reads from the recalibrated model -- data/byol/'s saved
+    # embeddings are therefore already precise-BN-recalibrated by default,
+    # with no separate data/byol_preciseBN/ subdir needed for NEW runs (that
+    # subdir convention is only for retroactively recalibrating OLD
+    # checkpoints that predate this flag -- see
+    # jobs/byol_hyperparameter_tuning/sbatch_recalibrate_bn_nested_v1.sh).
+    # byol_model_best.pt above is the AS-TRAINED checkpoint, saved BEFORE
+    # this step and left untouched, so it still reflects the exact weights
+    # training produced; the recalibrated copy is a new sibling file.
+    # =========================================================================
+    _test_extract_loader = _make_dataset_loader(_test_images_cur, _test_labels_cur, shuffle=False, drop_last=False)[1]
+
+    if not args.no_precise_bn:
+        print(f"\nRunning precise-BN recalibration{_label}...")
+        touched_enc = reset_and_enable_cumulative_bn(model.online_encoder)
+        touched_proj = reset_and_enable_cumulative_bn(model.online_projector)
+        print(f"  Reset {len(touched_enc)} BatchNorm module(s) in the online encoder and "
+              f"{len(touched_proj)} in the online projector to cumulative-average mode.")
+
+        model.train()
+        n_seen = 0
+        with torch.no_grad():
+            for loader in (train_extract_loader, _unlab_extract_loader_cur, _test_extract_loader):
+                for x1, *_rest in loader:
+                    x1 = x1.to(device)
+                    representation = model.online_encoder(x1)
+                    model.online_projector(representation)
+                    n_seen += x1.shape[0]
+        model.eval()
+        print(f"  Recalibration forward pass complete ({n_seen} images: train + "
+              f"unlabelled + test pools, unaugmented).")
+
+        _precise_chk_path = _out_dir / 'byol_model_best_preciseBN.pt'
+        _precise_ckpt = torch.load(_chk_path, map_location="cpu")
+        _precise_ckpt['model_state_dict'] = model.state_dict()
+        _precise_ckpt['preciseBN_recalibrated_from'] = str(_chk_path)
+        _precise_ckpt['preciseBN_pool_size'] = int(n_seen)
+        torch.save(_precise_ckpt, _precise_chk_path)
+        print(f"  Recalibrated checkpoint saved to {_precise_chk_path}")
+
+    # =========================================================================
     # EXTRACT PROJECTIONS
     # =========================================================================
 
@@ -1334,7 +1477,6 @@ for _item in _items:
         model, train_extract_loader, MODEL_TYPE, device, max_batches=None
     )
     print(f"   Train set projections: {train_projections.shape}")
-    _test_extract_loader = _make_dataset_loader(_test_images_cur, _test_labels_cur, shuffle=False, drop_last=False)[1]
     test_projections = extract_embeddings_from_loader(
         model, _test_extract_loader, MODEL_TYPE, device, max_batches=None
     )
@@ -1357,6 +1499,40 @@ for _item in _items:
         unlab_projections = None
 
     print(f"\nProjections saved to {_byol_dir_item}/")
+
+    # =========================================================================
+    # [COLLAPSE CHECK] eval-mode standardized RankMe on the SAVED projections
+    # -- extends the per-epoch effective_rank in history['effective_rank']
+    # above, which is computed on a LIVE TRAINING BATCH (train()-mode forward
+    # pass, using that batch's OWN live BatchNorm statistics) and so never
+    # notices eval-mode BatchNorm running-stat drift (see
+    # scripts/recalibrate_bn.py's module docstring -- the 2026-12-07 collapse
+    # diagnosis). This check instead runs on the ACTUAL saved eval-mode
+    # arrays, which is what every downstream classifier reads. "Standardized"
+    # = RankMe on the per-dimension z-scored array, not the raw one -- raw
+    # RankMe is dominated by a few huge-scale dimensions and can mask real
+    # collapse (confirmed on the encoder's 1280-dim space during that
+    # diagnosis).
+    # =========================================================================
+    def _standardized_rank(arr):
+        std = arr.std(axis=0, keepdims=True)
+        std[std < 1e-12] = 1.0
+        z = (arr - arr.mean(axis=0, keepdims=True)) / std
+        return float(effective_rank(torch.from_numpy(z.astype(np.float32))))
+
+    _collapse_check_train_rank = _standardized_rank(train_projections)
+    _collapse_check_test_rank = _standardized_rank(test_projections)
+    print(f"[COLLAPSE CHECK] eval-mode standardized RankMe (saved projections){_label}: "
+          f"train={_collapse_check_train_rank:.2f}  test={_collapse_check_test_rank:.2f}")
+    if _collapse_check_train_rank < 10 or _collapse_check_test_rank < 10:
+        print(f"[COLLAPSE CHECK] WARNING: standardized RankMe < 10 in the saved "
+              f"eval-mode projections{_label} -- possible representational collapse "
+              "(the per-epoch, live-train-mode-batch RankMe above would NOT catch "
+              "this). If --no-precise-bn was passed, try without it; otherwise see "
+              "scripts/recalibrate_bn.py.")
+    history['collapse_check_proj_rank_train'] = _collapse_check_train_rank
+    history['collapse_check_proj_rank_test'] = _collapse_check_test_rank
+    np.save(_byol_dir_item / 'training_history.npy', history)
 
     # =========================================================================
     # EXTRACT ENCODINGS (encoder output, before projector)
@@ -1636,7 +1812,13 @@ for _item in _items:
             json.dump(metrics, f, indent=4)
         print(f"Projection clustering metrics saved to {_out_dir / 'projection_metrics.json'}")
 
-if CROSS_VAL:
+if CROSS_VAL and args.fold is None:
+    # Skipped entirely when --fold restricts this run to one fold: _items
+    # would only hold that one fold, so a "mean/std across 5 folds"
+    # cv_summary.json here would be both misleading (n_folds says 5) and
+    # unsafe to write (a sibling invocation for a DIFFERENT fold under the
+    # same run_name could race to overwrite the same file -- see the
+    # --fold completion-marker note above).
     _cv_losses = [_it['avg_test_loss'] for _it in _items]
     _cv_summary = {
         'n_folds': CV_N_FOLDS,

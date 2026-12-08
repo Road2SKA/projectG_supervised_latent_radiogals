@@ -91,6 +91,12 @@ ap.add_argument("--k-views", type=int, default=0,
 ap.add_argument("--aug-seed-base", type=int, default=0,
                 help="Base seed for the K augmented views: view k is seeded with "
                      "aug_seed_base + k, for reproducibility (default: 0).")
+ap.add_argument("--byol-subdir-name", default="byol",
+                help="Name of the data/<name>/ subdir to read/write under each "
+                     "fold dir (default: 'byol', i.e. data/byol/ -- unchanged "
+                     "behaviour). Override (e.g. 'byol_preciseBN') to extract into "
+                     "a sibling dir without touching the existing data/byol/ "
+                     "arrays -- see scripts/recalibrate_bn.py.")
 args = ap.parse_args()
 
 # ── device ────────────────────────────────────────────────────────────────────
@@ -174,7 +180,7 @@ for fold_idx in ([None] if args.no_cv else args.folds):
     print(f"{'='*60}")
 
     fold_dir    = args.run_dir if args.no_cv else args.run_dir / f"cross_val_{fold_idx}"
-    byol_dir    = fold_dir / "data" / "byol"
+    byol_dir    = fold_dir / "data" / args.byol_subdir_name
 
     if _per_fold_mode:
         ckpt_path = fold_dir / "byol_model_best.pt"

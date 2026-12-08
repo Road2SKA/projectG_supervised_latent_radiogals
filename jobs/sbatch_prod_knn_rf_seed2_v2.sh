@@ -72,8 +72,18 @@ echo "PROD_DIR:   ${PROD_DIR}"
 # scripts/summarise_grid_seed1.py's build_row_v2()); re-load that config's
 # own seed_1/config.json (written by scripts/train_knn_rf.py) for the real
 # hyperparameter values, rather than re-parsing them out of config_name.
+#
+# GRIDS_HEADS_DIR points at _live_knn_rf_configs/, NOT heads/ directly --
+# heads/ (432 torch-head configs + these same KNN/RF ones) was tar'd away
+# on 2026-12-06 to relieve a project-wide file-count quota (see
+# outputs/grids_seed1_v2/runs.tar); only these 4 currently-selected KNN/RF
+# configs' seed_1/config.json were copied out first, to this sibling dir,
+# specifically so this still-live job keeps working without un-tarring.
+# If selection_by_input.json's KNN/RF winners ever change, whoever updates
+# that selection must also copy the new winner's seed_1/config.json here
+# (or untar runs.tar).
 SEL_BY_INPUT_JSON="${PERSIST_DIR}/outputs/grids_seed1_v2/selection_by_input.json"
-GRIDS_HEADS_DIR="${PERSIST_DIR}/outputs/grids_seed1_v2/heads"
+GRIDS_HEADS_DIR="${PERSIST_DIR}/outputs/grids_seed1_v2/_live_knn_rf_configs"
 if [ ! -f "${SEL_BY_INPUT_JSON}" ]; then
     echo "ERROR: ${SEL_BY_INPUT_JSON} not found. Run jobs/sbatch_summarise_grid_seed1_v2.sh first." >&2
     exit 1

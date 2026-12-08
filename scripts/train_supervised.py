@@ -104,7 +104,22 @@ def parse_args():
                     help="Label fraction. If given, reads train_sub_idx_f{f}.npy / "
                          "val_idx_f{f}.npy from --splits-dir (a seed-2 cross_val_<i> "
                          "folder) instead of train_sub_idx.npy / val_idx.npy. Default "
-                         "None: original seed-1 behaviour, unchanged.")
+                         "None: original seed-1 behaviour, unchanged. Required "
+                         "(non-None) for --split-mode tuning/final.")
+    ap.add_argument("--split-mode", choices=["legacy", "tuning", "final"], default="legacy",
+                    help="legacy (default): unchanged behaviour described above -- "
+                         "train on train_sub_idx[_f], early-stop AND report the "
+                         "selection macro F1 on the same val_idx[_f] set. "
+                         "tuning: train on train_tuning_idx_f{f}, early-stop on "
+                         "earlystop_tuning_idx_f{f} (a DIFFERENT set from what's "
+                         "reported), then report the selection macro F1 on "
+                         "val_idx_f{f} once, after restoring the early-stop-best "
+                         "weights -- --eval-test is refused in this mode (see "
+                         "below). final: train on train_final_idx_f{f}, early-stop "
+                         "AND report on earlystop_final_idx_f{f} (same set, same "
+                         "role as legacy's val_idx -- there is no separate "
+                         "selection split left once a config is already chosen); "
+                         "--eval-test is the only way to additionally see test.")
     ap.add_argument("--aug", required=True, choices=["off", "quart_ext_nonoise"],
                     help="'off': train on clean images. 'quart_ext_nonoise': "
                          "get_augmentation('quart_ext_nonoise') applied on-the-fly to "
@@ -247,6 +262,8 @@ def main():
         (Path(persist_dir) / "outputs" / "grids_seed1_v2").resolve(),
         (Path(persist_dir) / "outputs" / "production_seed2").resolve(),
         (Path(persist_dir) / "outputs" / "production_seed2_v2").resolve(),
+        (Path(persist_dir) / "outputs" / "grids_nested_seed2").resolve(),
+        (Path(persist_dir) / "outputs" / "production_nested_seed2").resolve(),
     ]
     out_dir = args.out_dir.resolve()
     if not any(_path_is_under(out_dir, root) for root in allowed_roots):
@@ -254,6 +271,13 @@ def main():
 
     if out_dir.exists() and not args.overwrite:
         sys.exit(f"ERROR: {out_dir} already exists. Pass --overwrite to replace it.")
+
+    # ── --split-mode validation (same rule as train_head.py) ────────────────
+    if args.split_mode in ("tuning", "final") and args.f is None:
+        sys.exit(f"ERROR: --split-mode {args.split_mode} requires --f.")
+    if args.split_mode == "tuning" and args.eval_test:
+        sys.exit("ERROR: --split-mode tuning never touches test data -- "
+                  "--eval-test is not allowed with it.")
 
     # ── seeding ───────────────────────────────────────────────────────────────
     # torch/cuda: model init — specifically the freshly-constructed
@@ -277,33 +301,62 @@ def main():
     class_names = class_names_for(args.label_set)
     n_classes = len(class_names)
 
-    # ── splits-dir indices (dataset-level). Two layouts — see module
-    #    docstring: plain (--f omitted, make_val_split.py) or fraction-suffixed
-    #    (--f given, make_val_split_cv.py, seed-2 production folders). ───────
-    if args.f is None:
-        train_sub_path = args.splits_dir / "train_sub_idx.npy"
-        val_path       = args.splits_dir / "val_idx.npy"
+    # ── splits-dir indices (dataset-level). Three layouts, by --split-mode —
+    #    see train_head.py's identical scheme for the full rationale:
+    #    legacy: plain (--f omitted) or fraction-suffixed (--f given) --
+    #      monitor (early-stop) and report (written to val_metrics.json) are
+    #      the SAME val_idx[_f] set.
+    #    tuning: train_tuning_idx_f{f} / earlystop_tuning_idx_f{f} (monitor)
+    #      / val_idx_f{f} (report) -- monitor and report are DIFFERENT sets.
+    #    final: train_final_idx_f{f} / earlystop_final_idx_f{f} for BOTH
+    #      monitor and report (same set). ───────────────────────────────────
+    if args.split_mode == "legacy":
+        if args.f is None:
+            train_path   = args.splits_dir / "train_sub_idx.npy"
+            monitor_path = args.splits_dir / "val_idx.npy"
+        else:
+            f_str = str(int(args.f)) if args.f == int(args.f) else str(args.f)
+            train_path   = args.splits_dir / f"train_sub_idx_f{f_str}.npy"
+            monitor_path = args.splits_dir / f"val_idx_f{f_str}.npy"
+        report_path = monitor_path
     else:
         f_str = str(int(args.f)) if args.f == int(args.f) else str(args.f)
-        train_sub_path = args.splits_dir / f"train_sub_idx_f{f_str}.npy"
-        val_path       = args.splits_dir / f"val_idx_f{f_str}.npy"
-    train_sub_idx_raw = np.load(train_sub_path)
-    val_idx_raw       = np.load(val_path)
+        if args.split_mode == "tuning":
+            train_path   = args.splits_dir / f"train_tuning_idx_f{f_str}.npy"
+            monitor_path = args.splits_dir / f"earlystop_tuning_idx_f{f_str}.npy"
+            report_path  = args.splits_dir / f"val_idx_f{f_str}.npy"
+        else:  # final
+            train_path   = args.splits_dir / f"train_final_idx_f{f_str}.npy"
+            monitor_path = args.splits_dir / f"earlystop_final_idx_f{f_str}.npy"
+            report_path  = monitor_path
 
-    # assert_filtered=True (--f omitted): --splits-dir's files were already
-    # filtered to this label set's rows by make_val_split.py, so
+    train_idx_raw   = np.load(train_path)
+    monitor_idx_raw = np.load(monitor_path)
+
+    # assert_filtered=True (legacy, --f omitted ONLY): --splits-dir's files
+    # were already filtered to this label set's rows by make_val_split.py, so
     # filter_dataset_rows asserts that rather than re-filters.
-    # assert_filtered=False (--f given / test set, always): the file
-    # contains ALL labelled sources, so rows are actively filtered by row_mask.
-    assert_filtered = args.f is None
-    train_sub_idx, y_train = filter_dataset_rows(
-        labels_full, train_sub_idx_raw, args.label_set, is_pure, assert_filtered)
-    val_idx, y_val = filter_dataset_rows(
-        labels_full, val_idx_raw, args.label_set, is_pure, assert_filtered)
-    print(f"train_sub: {len(train_sub_idx)}/{len(train_sub_idx_raw)} rows "
+    # assert_filtered=False (legacy --f given, tuning, final, test -- always):
+    # the file contains ALL labelled sources, so rows are actively filtered
+    # by row_mask.
+    assert_filtered = args.split_mode == "legacy" and args.f is None
+    train_idx, y_train = filter_dataset_rows(
+        labels_full, train_idx_raw, args.label_set, is_pure, assert_filtered)
+    monitor_idx, y_monitor = filter_dataset_rows(
+        labels_full, monitor_idx_raw, args.label_set, is_pure, assert_filtered)
+    print(f"train:   {len(train_idx)}/{len(train_idx_raw)} rows "
           f"after '{args.label_set}' filtering")
-    print(f"val:       {len(val_idx)}/{len(val_idx_raw)} rows "
+    print(f"monitor: {len(monitor_idx)}/{len(monitor_idx_raw)} rows "
           f"after '{args.label_set}' filtering")
+
+    if report_path == monitor_path:
+        report_idx, y_report = monitor_idx, y_monitor
+    else:
+        report_idx_raw = np.load(report_path)
+        report_idx, y_report = filter_dataset_rows(
+            labels_full, report_idx_raw, args.label_set, is_pure, assert_filtered)
+        print(f"report:  {len(report_idx)}/{len(report_idx_raw)} rows "
+              f"after '{args.label_set}' filtering")
 
     # ── test set, index/label side only (--eval-test): computed here, before
     #    config.json is written, purely so n_test can be recorded in it. The
@@ -326,13 +379,19 @@ def main():
     # (unlike train_head.py's embeddings, images_filtered.npy IS in dataset-
     # index order already — no train_index.npy-style remapping needed here.)
     images_full = np.load(args.data_dir / "images_filtered.npy").astype(np.float32) / 255.0
-    X_train_imgs = images_full[train_sub_idx]
-    X_val_imgs   = images_full[val_idx]
+    X_train_imgs   = images_full[train_idx]
+    X_monitor_imgs = images_full[monitor_idx]
+    # report is the SAME indices as monitor (legacy/final) or a DIFFERENT
+    # set (tuning, val_idx) -- see --split-mode help.
+    X_report_imgs = X_monitor_imgs if report_path == monitor_path else images_full[report_idx]
 
-    # ── on-the-fly augmentation for TRAINING images only; val is always clean ──
+    # ── on-the-fly augmentation for TRAINING images only; monitor/report are
+    #    always clean ──────────────────────────────────────────────────────
     train_transform = None if args.aug == "off" else get_augmentation(args.aug)
-    train_ds = ImageLabelDataset(X_train_imgs, y_train, transform=train_transform)
-    val_ds   = ImageLabelDataset(X_val_imgs,   y_val,   transform=None)
+    train_ds   = ImageLabelDataset(X_train_imgs,   y_train,   transform=train_transform)
+    monitor_ds = ImageLabelDataset(X_monitor_imgs, y_monitor, transform=None)
+    report_ds  = monitor_ds if report_path == monitor_path else ImageLabelDataset(
+        X_report_imgs, y_report, transform=None)
 
     # Seeded generator for the train loader: covers shuffling AND (via
     # PyTorch's worker-reseeding from this generator's base_seed) the
@@ -340,9 +399,11 @@ def main():
     train_generator = torch.Generator().manual_seed(args.seed)
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
                               num_workers=NUM_WORKERS, generator=train_generator)
-    # Val: shuffle=False so val_probs rows below line up with y_val's order.
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
-                            num_workers=NUM_WORKERS)
+    # shuffle=False so probs rows below line up with y_monitor's/y_report's order.
+    monitor_loader = DataLoader(monitor_ds, batch_size=args.batch_size, shuffle=False,
+                                num_workers=NUM_WORKERS)
+    report_loader = monitor_loader if report_path == monitor_path else DataLoader(
+        report_ds, batch_size=args.batch_size, shuffle=False, num_workers=NUM_WORKERS)
 
     steps_per_virtual_epoch = math.ceil(VIRTUAL_EPOCH_SAMPLES / args.batch_size)
 
@@ -365,9 +426,12 @@ def main():
         "model": "enb0_supervised", "splits_dir": str(args.splits_dir),
         "data_dir": str(args.data_dir),
         "aug": args.aug, "lr": args.lr, "wd": args.wd, "seed": args.seed,
-        "label_set": args.label_set, "f": args.f,
+        "label_set": args.label_set, "f": args.f, "split_mode": args.split_mode,
         "class_names": class_names, "n_classes": n_classes,
-        "n_train": len(train_sub_idx), "n_val": len(val_idx), "n_test": n_test,
+        "n_train": len(train_idx), "n_monitor": len(monitor_idx),
+        # n_val is the REPORTED set's size (see train_head.py's identical
+        # comment) -- key name kept for downstream readers.
+        "n_val": len(report_idx), "n_test": n_test,
         "batch_size": args.batch_size, "scheduler": args.scheduler,
         "steps_per_virtual_epoch": steps_per_virtual_epoch,
         "max_virtual_epochs": MAX_VIRTUAL_EPOCHS, "patience": PATIENCE,
@@ -400,20 +464,21 @@ def main():
     total_steps = 0
     stream = batch_stream()
 
-    def run_validation():
-        """One full pass over val_loader, model.eval() + no_grad. Returns
-        (val_loss, val_probs) with val_probs rows in val_idx order (shuffle=False)."""
+    def run_eval(loader, n):
+        """One full pass over `loader`, model.eval() + no_grad. Returns
+        (loss, probs) with probs rows in the loader's dataset order
+        (shuffle=False for monitor_loader/report_loader)."""
         model.eval()
-        val_loss_total = 0.0
+        loss_total = 0.0
         all_probs = []
         with torch.no_grad():
-            for xb, yb in val_loader:
+            for xb, yb in loader:
                 xb, yb = xb.to(device), yb.to(device)
                 logits = model(xb)
-                val_loss_total += criterion(logits, yb).item() * len(yb)
+                loss_total += criterion(logits, yb).item() * len(yb)
                 probs, _ = predict_from_logits(logits, is_pure)
                 all_probs.append(probs)
-        return val_loss_total / len(y_val), np.concatenate(all_probs, axis=0)
+        return loss_total / n, np.concatenate(all_probs, axis=0)
 
     def probs_to_preds(probs):
         """argmax for single-label sets, 0.5-threshold for multi-label —
@@ -437,9 +502,9 @@ def main():
             total_steps += 1
         train_loss = epoch_loss / epoch_n
 
-        val_loss, val_probs_np = run_validation()
+        val_loss, val_probs_np = run_eval(monitor_loader, len(y_monitor))
         val_preds = probs_to_preds(val_probs_np)
-        val_macro_f1 = f1_score(y_val, val_preds, average="macro", zero_division=0)
+        val_macro_f1 = f1_score(y_monitor, val_preds, average="macro", zero_division=0)
 
         if scheduler is not None:
             scheduler.step(val_macro_f1)
@@ -469,18 +534,21 @@ def main():
     with open(out_dir / "config.json", "w") as f:
         json.dump(config, f, indent=2)
 
-    # ── restore best epoch's weights before computing/saving final val outputs ──
+    # ── restore best epoch's weights before computing/saving final report
+    #    outputs. report == monitor (legacy/final) re-evaluates the same
+    #    loader; tuning evaluates the SEPARATE val_idx_f{f} set instead,
+    #    never seen during training or early stopping. ────────────────────
     model.load_state_dict(best_state)
-    _, val_probs_np = run_validation()
+    _, val_probs_np = run_eval(report_loader, len(y_report))
     val_preds = probs_to_preds(val_probs_np)
 
     val_metrics = {
         "best_epoch": best_virtual_epoch,  # key name kept for summarise_grid_seed1.py's reader
-        "val_macro_f1": float(f1_score(y_val, val_preds, average="macro", zero_division=0)),
+        "val_macro_f1": float(f1_score(y_report, val_preds, average="macro", zero_division=0)),
         "val_f1_per_class": f1_score(
-            y_val, val_preds, average=None, labels=list(range(n_classes)), zero_division=0
+            y_report, val_preds, average=None, labels=list(range(n_classes)), zero_division=0
         ).tolist(),
-        "val_accuracy": float(accuracy_score(y_val, val_preds)),
+        "val_accuracy": float(accuracy_score(y_report, val_preds)),
         "class_names": class_names,
     }
 
@@ -535,7 +603,7 @@ def main():
     # ── optional: persist the restored best-val-epoch model's weights ─────────
     # `model` is already model.load_state_dict(best_state)'d (done right
     # before the val-output block above) and was left in eval mode by
-    # run_validation()/the test loop -- this just saves exactly the weights
+    # run_eval()/the test loop -- this just saves exactly the weights
     # those outputs were already computed from.
     if args.save_checkpoint:
         torch.save(model.state_dict(), out_dir / "model.pt")

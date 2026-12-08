@@ -98,6 +98,10 @@ def parse_args():
                     help="training_seed_N dir containing data/byol/ "
                          "(labelled_train_{projections,encodings}[.npy|_aug-*.npy], "
                          "train_index.npy).")
+    ap.add_argument("--byol-subdir-name", default="byol",
+                    help="Name of the data/ subdir embeddings are read from "
+                         "(default: byol). Use byol_preciseBN to read "
+                         "precise-BN-recalibrated embeddings instead.")
     ap.add_argument("--splits-dir", required=True, type=Path,
                     help="Dir containing train_sub_idx.npy / val_idx.npy (see "
                          "make_val_split.py), OR (if --f is given) "
@@ -111,7 +115,22 @@ def parse_args():
                     help="Label fraction. If given, reads train_sub_idx_f{f}.npy / "
                          "val_idx_f{f}.npy from --splits-dir (a seed-2 cross_val_<i> "
                          "folder) instead of train_sub_idx.npy / val_idx.npy. Default "
-                         "None: original seed-1 behaviour, unchanged.")
+                         "None: original seed-1 behaviour, unchanged. Required "
+                         "(non-None) for --split-mode tuning/final.")
+    ap.add_argument("--split-mode", choices=["legacy", "tuning", "final"], default="legacy",
+                    help="legacy (default): unchanged behaviour described above -- "
+                         "train on train_sub_idx[_f], early-stop AND report the "
+                         "selection macro F1 on the same val_idx[_f] set. "
+                         "tuning: train on train_tuning_idx_f{f}, early-stop on "
+                         "earlystop_tuning_idx_f{f} (a DIFFERENT set from what's "
+                         "reported), then report the selection macro F1 on "
+                         "val_idx_f{f} once, after restoring the early-stop-best "
+                         "weights -- --eval-test is refused in this mode (see "
+                         "below). final: train on train_final_idx_f{f}, early-stop "
+                         "AND report on earlystop_final_idx_f{f} (same set, same "
+                         "role as legacy's val_idx -- there is no separate "
+                         "selection split left once a config is already chosen); "
+                         "--eval-test is the only way to additionally see test.")
     ap.add_argument("--input", required=True, choices=["encoder", "projection"],
                     help="'encoder' -> labelled_train_encodings.npy (1280-d); "
                          "'projection' -> labelled_train_projections.npy (128-d).")
@@ -204,7 +223,10 @@ def main():
     # for the --f/seed-2 production runs — a fifth, separate tree again.
     # production_seed2_v2/ is the same production tree re-run with the
     # grids_seed1_v2/ selection (see jobs/sbatch_prod_heads_seed2_v2.sh /
-    # jobs/sbatch_prod_supervised_seed2_v2.sh).
+    # jobs/sbatch_prod_supervised_seed2_v2.sh). grids_nested_seed2/ and
+    # production_nested_seed2/ are the --split-mode tuning/final trees for
+    # the nested-CV seed-2 scheme (tuning grid search / final chosen-config
+    # runs, respectively).
     allowed_roots = [
         (Path(persist_dir) / "outputs" / "grids_seed1").resolve(),
         (Path(persist_dir) / "outputs" / "grids_seed1_test").resolve(),
@@ -212,6 +234,8 @@ def main():
         (Path(persist_dir) / "outputs" / "grids_seed1_v2").resolve(),
         (Path(persist_dir) / "outputs" / "production_seed2").resolve(),
         (Path(persist_dir) / "outputs" / "production_seed2_v2").resolve(),
+        (Path(persist_dir) / "outputs" / "grids_nested_seed2").resolve(),
+        (Path(persist_dir) / "outputs" / "production_nested_seed2").resolve(),
     ]
     out_dir = args.out_dir.resolve()
     if not any(_path_is_under(out_dir, root) for root in allowed_roots):
@@ -219,6 +243,17 @@ def main():
 
     if out_dir.exists() and not args.overwrite:
         sys.exit(f"ERROR: {out_dir} already exists. Pass --overwrite to replace it.")
+
+    # ── --split-mode validation ──────────────────────────────────────────────
+    # tuning/final always read fraction-suffixed files (there is no bare
+    # train_tuning_idx.npy/train_final_idx.npy) -- --f is required. tuning
+    # must never touch test data during hyperparameter comparison, so
+    # --eval-test is refused outright rather than left to caller discipline.
+    if args.split_mode in ("tuning", "final") and args.f is None:
+        sys.exit(f"ERROR: --split-mode {args.split_mode} requires --f.")
+    if args.split_mode == "tuning" and args.eval_test:
+        sys.exit("ERROR: --split-mode tuning never touches test data -- "
+                  "--eval-test is not allowed with it.")
 
     # ── seeding ───────────────────────────────────────────────────────────────
     # torch: head weight init (below). numpy Generator: minibatch shuffling
@@ -236,21 +271,46 @@ def main():
     class_names = class_names_for(args.label_set)
     n_classes = len(class_names)
 
-    # ── splits-dir indices (dataset-level). Two layouts — see module
-    #    docstring: plain (--f omitted, make_val_split.py) or fraction-suffixed
-    #    (--f given, make_val_split_cv.py, seed-2 production folders). ───────
-    if args.f is None:
-        train_sub_path = args.splits_dir / "train_sub_idx.npy"
-        val_path       = args.splits_dir / "val_idx.npy"
+    # ── splits-dir indices (dataset-level). Three layouts, by --split-mode:
+    #    legacy: plain (--f omitted, make_val_split.py) or fraction-suffixed
+    #      (--f given, make_val_split_cv.py, seed-2 production folders) --
+    #      "monitor" (used for early stopping, every virtual epoch) and
+    #      "report" (evaluated once at the end, written to val_metrics.json)
+    #      are the SAME val_idx[_f] set, exactly as before --split-mode existed.
+    #    tuning: train_tuning_idx_f{f} for training, earlystop_tuning_idx_f{f}
+    #      for monitor, val_idx_f{f} for report -- monitor and report are
+    #      DIFFERENT sets (val_idx is never seen until after early stopping
+    #      is completely finished).
+    #    final: train_final_idx_f{f} for training, earlystop_final_idx_f{f}
+    #      for BOTH monitor and report (same set) -- same monitor==report
+    #      shape as legacy, just a different split.
+    #    See scripts/make_val_split_cv.py / scripts/make_earlystop_splits_cv.py
+    #    for how these files are produced. ────────────────────────────────────
+    if args.split_mode == "legacy":
+        if args.f is None:
+            train_path   = args.splits_dir / "train_sub_idx.npy"
+            monitor_path = args.splits_dir / "val_idx.npy"
+        else:
+            f_str = str(int(args.f)) if args.f == int(args.f) else str(args.f)
+            train_path   = args.splits_dir / f"train_sub_idx_f{f_str}.npy"
+            monitor_path = args.splits_dir / f"val_idx_f{f_str}.npy"
+        report_path = monitor_path
     else:
         f_str = str(int(args.f)) if args.f == int(args.f) else str(args.f)
-        train_sub_path = args.splits_dir / f"train_sub_idx_f{f_str}.npy"
-        val_path       = args.splits_dir / f"val_idx_f{f_str}.npy"
-    train_sub_idx_raw = np.load(train_sub_path)
-    val_idx_raw       = np.load(val_path)
+        if args.split_mode == "tuning":
+            train_path   = args.splits_dir / f"train_tuning_idx_f{f_str}.npy"
+            monitor_path = args.splits_dir / f"earlystop_tuning_idx_f{f_str}.npy"
+            report_path  = args.splits_dir / f"val_idx_f{f_str}.npy"
+        else:  # final
+            train_path   = args.splits_dir / f"train_final_idx_f{f_str}.npy"
+            monitor_path = args.splits_dir / f"earlystop_final_idx_f{f_str}.npy"
+            report_path  = monitor_path
+
+    train_idx_raw   = np.load(train_path)
+    monitor_idx_raw = np.load(monitor_path)
 
     # ── dataset index -> embedding row, via train_index.npy (never by position) ──
-    byol_dir = args.run_dir / "data" / "byol"
+    byol_dir = args.run_dir / "data" / args.byol_subdir_name
     train_index = np.load(byol_dir / "train_index.npy")
     index_to_row = {int(idx): row for row, idx in enumerate(train_index)}
 
@@ -263,24 +323,36 @@ def main():
                 f"{byol_dir / 'train_index.npy'} — --splits-dir and --run-dir "
                 "disagree about the training split.") from e
 
-    # assert_filtered=True (--f omitted): --splits-dir's files were already
-    # filtered to this label set's rows by make_val_split.py, so filter_dataset_rows
-    # asserts that rather than re-filters — silently dropping rows here would
-    # desync (dataset_idx <-> embedding row) pairs matched up via rows_for() below.
-    # assert_filtered=False (--f given / test set, always): the file
-    # contains ALL labelled sources, so rows are actively filtered by row_mask.
-    assert_filtered = args.f is None
-    train_sub_idx, y_train = filter_dataset_rows(
-        labels_full, train_sub_idx_raw, args.label_set, is_pure, assert_filtered)
-    val_idx, y_val = filter_dataset_rows(
-        labels_full, val_idx_raw, args.label_set, is_pure, assert_filtered)
-    print(f"train_sub: {len(train_sub_idx)}/{len(train_sub_idx_raw)} rows "
+    # assert_filtered=True (legacy, --f omitted ONLY): --splits-dir's files
+    # were already filtered to this label set's rows by make_val_split.py, so
+    # filter_dataset_rows asserts that rather than re-filters — silently
+    # dropping rows here would desync (dataset_idx <-> embedding row) pairs
+    # matched up via rows_for() below.
+    # assert_filtered=False (legacy --f given, tuning, final, test -- always):
+    # the file contains ALL labelled sources, so rows are actively filtered
+    # by row_mask.
+    assert_filtered = args.split_mode == "legacy" and args.f is None
+    train_idx, y_train = filter_dataset_rows(
+        labels_full, train_idx_raw, args.label_set, is_pure, assert_filtered)
+    monitor_idx, y_monitor = filter_dataset_rows(
+        labels_full, monitor_idx_raw, args.label_set, is_pure, assert_filtered)
+    print(f"train:   {len(train_idx)}/{len(train_idx_raw)} rows "
           f"after '{args.label_set}' filtering")
-    print(f"val:       {len(val_idx)}/{len(val_idx_raw)} rows "
+    print(f"monitor: {len(monitor_idx)}/{len(monitor_idx_raw)} rows "
           f"after '{args.label_set}' filtering")
 
-    train_rows = rows_for(train_sub_idx)
-    val_rows   = rows_for(val_idx)
+    if report_path == monitor_path:
+        report_idx, y_report = monitor_idx, y_monitor
+    else:
+        report_idx_raw = np.load(report_path)
+        report_idx, y_report = filter_dataset_rows(
+            labels_full, report_idx_raw, args.label_set, is_pure, assert_filtered)
+        print(f"report:  {len(report_idx)}/{len(report_idx_raw)} rows "
+              f"after '{args.label_set}' filtering")
+
+    train_rows   = rows_for(train_idx)
+    monitor_rows = rows_for(monitor_idx)
+    report_rows  = monitor_rows if report_path == monitor_path else rows_for(report_idx)
 
     # ── test set, index/label side only (--eval-test): computed here, before
     #    config.json is written, purely so n_test can be recorded in it. The
@@ -309,12 +381,15 @@ def main():
         aug_path = byol_dir / f"labelled_train_{feature_name}_aug-{args.aug}.npy"
         aug_views = np.load(aug_path).astype(np.float32)
 
-    X_train_clean = clean[train_rows]  # (n_train, D) — used to fit the scaler when aug is off
-    X_val = clean[val_rows]            # (n_val, D) — val is ALWAYS the clean embedding
+    X_train_clean = clean[train_rows]    # (n_train, D) — used to fit the scaler when aug is off
+    X_monitor = clean[monitor_rows]      # (n_monitor, D) — early-stop set, ALWAYS clean embedding
+    # report is the SAME array as monitor (legacy/final) or a different one
+    # (tuning) — see module docstring / --split-mode help.
+    X_report = X_monitor if report_path == monitor_path else clean[report_rows]
 
     # ── StandardScaler: fit on the training embeddings actually used for
     #    training (every one of the 10 views, stacked, when --aug is on;
-    #    just the clean embedding otherwise), then applied to val. ───────────
+    #    just the clean embedding otherwise), then applied to monitor/report. ──
     scaler = StandardScaler()
     if args.aug == "off":
         scaler.fit(X_train_clean)
@@ -323,8 +398,10 @@ def main():
         stacked = aug_views[:, train_rows, :].reshape(-1, d)  # (K * n_train, D)
         scaler.fit(stacked)
 
-    X_val_scaled = scaler.transform(X_val).astype(np.float32)
-    in_dim = X_val_scaled.shape[1]
+    X_monitor_scaled = scaler.transform(X_monitor).astype(np.float32)
+    X_report_scaled = (X_monitor_scaled if report_path == monitor_path
+                        else scaler.transform(X_report).astype(np.float32))
+    in_dim = X_monitor_scaled.shape[1]
 
     if args.aug == "off":
         # Training data is fixed for the whole run: scale once up front.
@@ -369,12 +446,18 @@ def main():
     hidden_str = args.hidden.strip()
     hidden_sizes = [int(h) for h in hidden_str.split(",")] if hidden_str else []
     config = {
-        "run_dir": str(args.run_dir), "splits_dir": str(args.splits_dir),
+        "run_dir": str(args.run_dir), "byol_subdir_name": args.byol_subdir_name,
+        "splits_dir": str(args.splits_dir),
         "input": args.input, "hidden": args.hidden, "hidden_sizes": hidden_sizes,
         "aug": args.aug, "lr": args.lr, "wd": args.wd, "seed": args.seed,
-        "label_set": args.label_set, "f": args.f,
+        "label_set": args.label_set, "f": args.f, "split_mode": args.split_mode,
         "class_names": class_names, "n_classes": n_classes,
-        "n_train": n_train, "n_val": len(val_rows), "n_test": n_test, "in_dim": in_dim,
+        "n_train": n_train, "n_monitor": len(monitor_rows),
+        # n_val is the REPORTED set's size (same as n_monitor except in
+        # tuning mode, where report is val_idx -- a different, larger set
+        # than the earlystop_tuning monitor set); kept under this key name
+        # for downstream readers (e.g. summarise_grid_seed1.py) unchanged.
+        "n_val": len(report_rows), "n_test": n_test, "in_dim": in_dim,
         "batch_size": args.batch_size, "scheduler": args.scheduler,
         "steps_per_virtual_epoch": steps_per_virtual_epoch,
         "max_virtual_epochs": MAX_VIRTUAL_EPOCHS, "patience": PATIENCE,
@@ -395,8 +478,8 @@ def main():
     # initial_multilabel: independent per-class sigmoid + binary cross-entropy.
     criterion = nn.CrossEntropyLoss() if is_pure else nn.BCEWithLogitsLoss()
 
-    X_val_t = torch.from_numpy(X_val_scaled).to(device)
-    y_val_t = target_tensor(y_val, is_pure).to(device)
+    X_monitor_t = torch.from_numpy(X_monitor_scaled).to(device)
+    y_monitor_t = target_tensor(y_monitor, is_pure).to(device)
     y_train_t = target_tensor(y_train, is_pure)  # batched onto device per-minibatch below
 
     best_val_f1 = -1.0
@@ -424,13 +507,15 @@ def main():
             total_steps += 1
         train_loss = epoch_loss / epoch_n
 
-        # ── validation: always clean, always the full val set in one pass ────
+        # ── early-stop monitoring: always clean, always the full monitor set
+        #    in one pass (val_idx[_f] in legacy, earlystop_tuning/final_idx_f{f}
+        #    otherwise -- see --split-mode) ────────────────────────────────────
         model.eval()
         with torch.no_grad():
-            val_logits = model(X_val_t)
-            val_loss = criterion(val_logits, y_val_t).item()
+            val_logits = model(X_monitor_t)
+            val_loss = criterion(val_logits, y_monitor_t).item()
             val_probs_np, val_preds = predict_from_logits(val_logits, is_pure)
-        val_macro_f1 = f1_score(y_val, val_preds, average="macro", zero_division=0)
+        val_macro_f1 = f1_score(y_monitor, val_preds, average="macro", zero_division=0)
 
         if scheduler is not None:
             scheduler.step(val_macro_f1)
@@ -460,20 +545,24 @@ def main():
     with open(out_dir / "config.json", "w") as f:
         json.dump(config, f, indent=2)
 
-    # ── restore best epoch's weights before computing/saving final val outputs ──
+    # ── restore best epoch's weights before computing/saving final report
+    #    outputs. report == monitor (legacy/final) reuses the exact same
+    #    tensor/labels already in scope; tuning uses the SEPARATE val_idx_f{f}
+    #    set, never seen during training or early stopping. ──────────────────
+    X_report_t = X_monitor_t if report_path == monitor_path else torch.from_numpy(X_report_scaled).to(device)
     model.load_state_dict(best_state)
     model.eval()
     with torch.no_grad():
-        val_logits = model(X_val_t)
+        val_logits = model(X_report_t)
         val_probs_np, val_preds = predict_from_logits(val_logits, is_pure)
 
     val_metrics = {
         "best_epoch": best_virtual_epoch,  # key name kept for summarise_grid_seed1.py's reader
-        "val_macro_f1": float(f1_score(y_val, val_preds, average="macro", zero_division=0)),
+        "val_macro_f1": float(f1_score(y_report, val_preds, average="macro", zero_division=0)),
         "val_f1_per_class": f1_score(
-            y_val, val_preds, average=None, labels=list(range(n_classes)), zero_division=0
+            y_report, val_preds, average=None, labels=list(range(n_classes)), zero_division=0
         ).tolist(),
-        "val_accuracy": float(accuracy_score(y_val, val_preds)),
+        "val_accuracy": float(accuracy_score(y_report, val_preds)),
         "class_names": class_names,
     }
 
@@ -497,7 +586,7 @@ def main():
         # Dataset index -> embedding row via test_index.npy — a mapping
         # SEPARATE from train_index.npy's (test_{projections,encodings}.npy
         # rows follow the test extraction's own order, not train's). Never
-        # assume positional alignment, same rule as train_rows/val_rows above.
+        # assume positional alignment, same rule as train_rows/monitor_rows/report_rows above.
         test_index = np.load(byol_dir / "test_index.npy")
         test_index_to_row = {int(idx): row for row, idx in enumerate(test_index)}
         try:

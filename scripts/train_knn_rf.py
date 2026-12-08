@@ -16,6 +16,19 @@ train_head.py but raises NotImplementedError, since nothing in the current
 KNN/RF grid/production pipeline (always task="wsup", always initial_pure)
 exercises it; a MultiOutputClassifier wrapper would be needed first.
 
+--split-mode {legacy, tuning, final} (default legacy): legacy reads
+train_sub_idx[_f].npy for training (unchanged original behaviour). tuning
+reads train_tuning_idx_f{f}.npy for training instead -- the SAME training
+data train_head.py's --split-mode tuning uses -- for a like-for-like
+comparison with the heads grid; --f is required and --eval-test is refused
+in this mode (same hard rule as train_head.py's tuning mode). final reads
+train_final_idx_f{f}.npy for training (the SAME training data
+train_head.py's --split-mode final uses) and reports on
+earlystop_final_idx_f{f}.npy as "val" -- there is no early-stopping LOOP
+either way (KNN/RF fit once), so this is a plain evaluation split, not a
+monitor; --f is required and --eval-test is the normal way this mode is
+used (production). legacy/tuning report on val_idx_f{f}.npy.
+
 Writes the SAME config.json / val_metrics.json / test_metrics.json /
 val_probs.npy / test_probs.npy schema as train_head.py, so
 scripts/summarise_grid_seed1.py and scripts/summarise_production_seed2.py
@@ -66,11 +79,26 @@ def parse_args():
     ap.add_argument("--run-dir", required=True, type=Path,
                     help="training_seed_N dir containing data/byol/ "
                          "(labelled_train_{projections,encodings}.npy, train_index.npy).")
+    ap.add_argument("--byol-subdir-name", default="byol",
+                    help="Name of the data/ subdir embeddings are read from "
+                         "(default: byol). Use byol_preciseBN to read "
+                         "precise-BN-recalibrated embeddings instead.")
     ap.add_argument("--splits-dir", required=True, type=Path,
                     help="Dir containing train_sub_idx.npy / val_idx.npy, OR (if --f is "
                          "given) train_sub_idx_f{f}.npy / val_idx_f{f}.npy in a seed-2 "
                          "data_splits/2/cross_val_<i>/ folder -- same two layouts as "
-                         "scripts/train_head.py.")
+                         "scripts/train_head.py. --split-mode tuning reads "
+                         "train_tuning_idx_f{f}.npy for training instead -- see "
+                         "--split-mode help.")
+    ap.add_argument("--split-mode", choices=["legacy", "tuning", "final"], default="legacy",
+                    help="legacy (default): train on train_sub_idx[_f], report on "
+                         "val_idx[_f] (unchanged original behaviour). tuning: train on "
+                         "train_tuning_idx_f{f} instead -- the same training data "
+                         "train_head.py's --split-mode tuning uses -- still report on "
+                         "val_idx_f{f}. Requires --f; refuses --eval-test. final: train on "
+                         "train_final_idx_f{f}, report on earlystop_final_idx_f{f}. "
+                         "Requires --f; --eval-test is the normal way this is used "
+                         "(see module docstring).")
     ap.add_argument("--label-set", default="initial_pure",
                     choices=["initial_pure", "fri_vs_frii", "initial_multilabel"],
                     help="Label set. Only the is_pure path (initial_pure/fri_vs_frii) "
@@ -167,9 +195,18 @@ def main():
             f"--label-set {args.label_set!r} is multi-label; train_knn_rf.py only "
             "implements the single-label (is_pure) path -- see module docstring.")
 
+    # ── --split-mode validation (same rules as train_head.py's tuning/final modes) ──
+    if args.split_mode in ("tuning", "final") and args.f is None:
+        sys.exit(f"ERROR: --split-mode {args.split_mode} requires --f.")
+    if args.split_mode == "tuning" and args.eval_test:
+        sys.exit("ERROR: --split-mode tuning never touches test data -- "
+                  "--eval-test is not allowed with it.")
+
     # ── guardrail: --out-dir must live under one of the same allowed roots
     #    as scripts/train_head.py (identical check, duplicated rather than
-    #    imported to keep this script runnable standalone). ─────────────────
+    #    imported to keep this script runnable standalone). grids_nested_seed2/
+    #    and production_nested_seed2/ are the nested-CV seed-2 trees --
+    #    added for --split-mode tuning's KNN/RF-on-nested-grid appendix use. ──
     persist_dir = os.environ.get("PERSIST_DIR")
     if not persist_dir:
         sys.exit("ERROR: PERSIST_DIR environment variable is not set "
@@ -181,6 +218,8 @@ def main():
         (Path(persist_dir) / "outputs" / "grids_seed1_v2").resolve(),
         (Path(persist_dir) / "outputs" / "production_seed2").resolve(),
         (Path(persist_dir) / "outputs" / "production_seed2_v2").resolve(),
+        (Path(persist_dir) / "outputs" / "grids_nested_seed2").resolve(),
+        (Path(persist_dir) / "outputs" / "production_nested_seed2").resolve(),
     ]
     out_dir = args.out_dir.resolve()
     if not any(_path_is_under(out_dir, root) for root in allowed_roots):
@@ -195,8 +234,21 @@ def main():
     class_names = class_names_for(args.label_set)
     n_classes = len(class_names)
 
-    # ── splits-dir indices -- identical two-layout logic to train_head.py ──
-    if args.f is None:
+    # ── splits-dir indices -- legacy: identical two-layout logic to
+    #    train_head.py. tuning: train on train_tuning_idx_f{f} instead (the
+    #    same training data train_head.py's --split-mode tuning uses), still
+    #    report on val_idx_f{f}. final: train_final_idx_f{f} for training,
+    #    earlystop_final_idx_f{f} for report -- no separate monitor/early-stop
+    #    split either way, see module docstring. ─────────────────────────────
+    if args.split_mode == "tuning":
+        f_str = str(int(args.f)) if args.f == int(args.f) else str(args.f)
+        train_sub_path = args.splits_dir / f"train_tuning_idx_f{f_str}.npy"
+        val_path       = args.splits_dir / f"val_idx_f{f_str}.npy"
+    elif args.split_mode == "final":
+        f_str = str(int(args.f)) if args.f == int(args.f) else str(args.f)
+        train_sub_path = args.splits_dir / f"train_final_idx_f{f_str}.npy"
+        val_path       = args.splits_dir / f"earlystop_final_idx_f{f_str}.npy"
+    elif args.f is None:
         train_sub_path = args.splits_dir / "train_sub_idx.npy"
         val_path       = args.splits_dir / "val_idx.npy"
     else:
@@ -206,7 +258,7 @@ def main():
     train_sub_idx_raw = np.load(train_sub_path)
     val_idx_raw       = np.load(val_path)
 
-    byol_dir = args.run_dir / "data" / "byol"
+    byol_dir = args.run_dir / "data" / args.byol_subdir_name
     train_index = np.load(byol_dir / "train_index.npy")
     index_to_row = {int(idx): row for row, idx in enumerate(train_index)}
 
@@ -259,9 +311,11 @@ def main():
     # ── config.json ───────────────────────────────────────────────────────
     out_dir.mkdir(parents=True, exist_ok=True)
     config = {
-        "run_dir": str(args.run_dir), "splits_dir": str(args.splits_dir),
+        "run_dir": str(args.run_dir), "byol_subdir_name": args.byol_subdir_name,
+        "splits_dir": str(args.splits_dir),
         "input": args.input, "hidden": "", "classifier": args.classifier,
         "seed": args.seed, "label_set": args.label_set, "f": args.f,
+        "split_mode": args.split_mode,
         "class_names": class_names, "n_classes": n_classes,
         "n_train": n_train, "n_val": len(val_rows), "n_test": n_test, "in_dim": in_dim,
         # Placeholders -- see module docstring.
