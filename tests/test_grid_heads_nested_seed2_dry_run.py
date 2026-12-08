@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = REPO_ROOT / "jobs" / "sbatch_grid_heads_nested_seed2.sh"
+SCRIPT = REPO_ROOT / "jobs" / "_archive" / "sbatch_grid_heads_nested_seed2.sh"
 SCORING_DIR = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/grid_byol/selection")
 SWEEP_RUNS_ROOT = Path(
     "/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/hyperparameter_tuning_nested_seed2/byol_runs"
@@ -41,7 +41,8 @@ SKIP_RE = re.compile(r"^\[task \d+\] (?P<name>\S+) fold=(?P<fold>\d+)  SKIP \(")
 # -- so this DEAD script's DRY_RUN can no longer succeed, and never will
 # again (it will never be resubmitted). Skip this whole module rather than
 # leave a permanently-failing test for permanently-archived data; see
-# claude/archive_plan.md.
+# claude/archive_plan.md. The job script itself was also moved into
+# jobs/_archive/ (2026-12-08 job-script archiving pass) for the same reason.
 pytestmark = pytest.mark.skipif(
     not SWEEP_RUNS_ROOT.is_dir(),
     reason="sweep tree archived in the 2026-12-08 outputs/ reorg -- this script is dead/superseded",

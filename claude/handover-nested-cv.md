@@ -759,39 +759,142 @@ Gotchas worth knowing
 - Nothing has been committed — every new file is untracked, every modified
   file uncommitted, per explicit instruction throughout this whole effort.
 
+16. Production confirmed complete/audited; job-script archiving; notebook
+    executed for real; main results (2026-12-08)
+---------------------------------------------------------------------------
+Prod heads/KNN-RF (resubmitted at the end of stage 15) finished and were
+independently confirmed complete and audited: 990/35/60 non-Supervised
+cells (heads/KNN-RF) + Supervised, no pre-labelfix contamination flagged.
+production_nested_seed2_pbn/ (now outputs/final_classifiers/ post-reorg,
+see outputs/README.md) is the final deliverable; outputs/README.md's
+reorg (also 2026-12-08) is the authoritative map of current paths --
+anything below uses the NEW names (final_classifiers/, grid_classifiers/,
+grid_byol/, final_byol/), not the old symlinked ones.
+
+a. Job-script archiving. Moved 6 superseded non-pbn job scripts into the
+   new jobs/_archive/ (did not exist before): sbatch_grid_heads_nested_seed2.sh
+   (unrestricted all-32, never finished/used), sbatch_grid_heads_nested_seed2_v1.sh,
+   sbatch_grid_knn_rf_nested_seed2_v1.sh, sbatch_prod_heads_nested_seed2_v1.sh,
+   sbatch_prod_knn_rf_nested_seed2_v1.sh (all four superseded by their
+   _pbn siblings), and jobs/byol_hyperparameter_tuning/sbatch_select_knn_rf_nested_seed2.sh
+   (superseded by sbatch_select_pbn_nested_seed2.sh, which selects both
+   heads and KNN/RF over the pbn grids). NOT touched: sbatch_grid_supervised_nested_seed2.sh
+   / sbatch_prod_supervised_nested_seed2_v1.sh (no pbn counterpart exists --
+   Supervised has no BYOL dependency, so it was never rerun, just copied;
+   these two scripts are still the live/only version) and every BYOL
+   backbone-training/extraction script under jobs/byol_hyperparameter_tuning/
+   (a different pipeline stage where the pbn/non-pbn distinction doesn't
+   apply -- recalibration happens AFTER training, not during it).
+
+   Three tests referenced the moved scripts by path:
+   tests/test_grid_heads_nested_seed2_dry_run.py (already module-skipped
+   pre-archiving, since its sweep-tree dependency was archived in the
+   2026-12-06 reorg -- SCRIPT path updated to jobs/_archive/ for
+   consistency, stays skipped), tests/test_grid_heads_nested_seed2_v1_dry_run.py
+   (SCRIPT path updated to jobs/_archive/; re-ran all 7 tests and they
+   still pass as-is -- the resolution logic it exercises and the data it
+   reads, grid_byol/selection/ + grid_byol/tuningview/, were never
+   archived, so this one is kept ACTIVE, not skipped, with a note added
+   explaining why), tests/test_production_nested_seed2_v1_split_and_test_access.py
+   (HEADS_JOB path updated to jobs/_archive/; SUPERVISED_JOB untouched,
+   still live at its original path). Full suite re-run after all edits:
+   367 passed, 50 skipped, same 2 pre-existing unrelated collection
+   errors (test_class_weights.py, test_ijepa_mask_sampler.py) as always.
+
+b. notebooks/classification_nested.ipynb executed for real for the first
+   time (`jupyter nbconvert --to notebook --execute --inplace`) -- all 61
+   cells ran with ZERO error cells, including Section 6 (ROC/PR/
+   calibration), which stage 14/15's notes predicted would raise on the
+   old v2 path if run -- it did NOT raise; it produced all three PDFs
+   (roc_sw_sweep.pdf, pr_sw_sweep.pdf, calibration_sw_sweep.pdf) cleanly,
+   with only a handful of benign "Mean of empty slice" RuntimeWarnings in
+   the calibration cell (some (sw, class) combination had no probability
+   mass in some confidence bin for some fold -- did not crash or produce
+   a wrong-looking plot, not investigated further since it was explicitly
+   out of scope). Sections 3/4/5's stage-14 patches (input_comparison.csv
+   path + task/sw/f filter, encoder-only Section-4 filter, _v2_lookup
+   comparison-string + task-column fix, Section-5 nested-layout path
+   resolution) all worked end-to-end against real data on the first try --
+   no further fixes needed.
+
+c. Main results, read directly from outputs/final_classifiers/summary/
+   {means,paired,input_comparison}.csv (217 (task,model,input,sw,f) mean
+   rows; "task" in {fractions, fri_vs_frii, multilabel, wsup} -- fractions
+   and wsup share identical f=1 rows by construction, wsup's extra rows
+   are its KNN/RF appendix and a wider sw sweep at f=1 only):
+
+   Per-task test Macro F1 (mean ± std, n=5 folds) at sw=0, f=1, vs Supervised:
+     Supervised:    fractions/wsup 0.690±0.036 | fri_vs_frii 0.843±0.017
+                    | multilabel 0.639±0.010
+     Linear (enc):  0.702±0.033 | 0.830±0.013 | 0.623±0.021
+     Linear (proj): 0.690±0.036 | 0.835±0.010 | 0.604±0.015
+     MLP1 (enc):    0.703±0.024 | 0.830±0.019 | 0.611±0.023
+     MLP1 (proj):   0.711±0.032 | 0.844±0.008 | 0.609±0.026
+     MLP2 (enc):    0.714±0.032 | 0.834±0.011 | 0.617±0.017
+     MLP2 (proj):   0.698±0.021 | 0.834±0.011 | 0.607±0.012
+     KNN (enc/proj, wsup only):  0.663±0.027 / 0.667±0.020
+     RF  (enc/proj, wsup only):  0.601±0.033 / 0.609±0.048
+   Paired vs Supervised at sw=0/f=1 (Wilcoxon p, n=5): every head group
+   (Linear/MLP1/MLP2 x encoder/projection) is statistically indistinguishable
+   from Supervised in all 4 tasks (all p >= 0.12, most p > 0.3). The ONLY
+   significant difference at sw=0 is RF (appendix-only, wsup task):
+   RF-encoder -0.089 vs Supervised, p=0.031 (5/5 folds worse); RF-projection
+   -0.081, p=0.087 (not quite significant) -- RF is consistently the
+   weakest group, never beats Supervised, KNN/Linear/MLP1/MLP2 all roughly
+   tie it.
+
+   sw effect at f=1 for the Linear probe (sw vs sw=0, Wilcoxon p, n=5),
+   across all 4 tasks: mostly NOT significant and inconsistent in sign.
+   Two genuine hits: fri_vs_frii encoder sw=0.1 vs sw=0, +0.0154, p=0.026,
+   5/5 folds improved; multilabel projection sw=0.05 vs sw=0, +0.0183,
+   p=0.0014, 5/5 folds improved. Two genuine (mild) harms: fractions/wsup
+   encoder sw=0.5 vs sw=0, -0.027, p=0.040, 0/5 folds improved; multilabel
+   encoder sw=1 vs sw=0, -0.011, p=0.048, 0/5 folds improved. Everything
+   else (including every sw=10 comparison) is non-significant. Net
+   picture: a small sw (0.05-0.1) sometimes gives a small, task-dependent
+   boost; sw>=0.5 never helps and sometimes hurts -- consistent with the
+   collapse-risk story already established in stages 6/10/11, just mostly
+   too small an effect to clear significance at n=5 folds. (Aside, not
+   asked for but notable: RF-encoder's OWN sw=0.1-vs-sw=0 effect, wsup
+   task, is the single strongest sw effect in the whole paired table:
+   +0.030, p=0.00067, 5/5 folds -- RF benefits far more from sw than any
+   head group does, even though it never catches Supervised in absolute
+   terms.)
+
+   Encoder vs projection at sw=0/f=1 (from input_comparison.csv's "paired"
+   rows, Wilcoxon p, n=5): NO significant difference anywhere -- every
+   one of the 13 (task, model) pairs checked (Linear/MLP1/MLP2 x all 4
+   tasks, plus KNN/RF for wsup) has p >= 0.19, most p > 0.4. Clean null
+   result, consistent across the whole production grid.
+
+   Flagged as odd, investigated, judged NOT a bug:
+     - 19/1085 (1.7%) production test_metrics.json files have an exact
+       0.0 per-class F1. ALL 19 are in the "fractions" task at f in
+       {0.05, 0.1} (the smallest label budgets), ALL are MLP1 or MLP2
+       (never Linear probe, never KNN/RF/Supervised), and the zeroed
+       class is almost always "Spirals" (idx 3) or occasionally "Relaxed
+       doubles" (idx 4) -- the two rarest classes in this label set.
+       Reads as a genuine small-sample effect (too few labelled rare-class
+       examples at f<=0.1 for the higher-capacity MLP heads to ever
+       predict them) rather than a wiring bug -- Linear probe's lower
+       capacity avoids this failure mode entirely at the same f, and it
+       never appears at f>=0.25 or in any other task.
+     - No single-fold outlier within any of the 217 (task,model,input,
+       sw,f) cells (checked |z|>2.2 of each fold's test_macro_f1 against
+       its own cell's 5-fold mean/std -- zero hits). Fold-level means
+       ARE mildly uneven across cells (fold 2 runs ~0.03-0.05 lower than
+       the best fold in every one of the 4 tasks, folds 1/4 tend
+       highest) -- a consistent, mild difficulty-of-split effect, not an
+       outlier/broken fold.
+
 Next steps (not started)
 -------------------------
-- Grid heads 5565866 and select 5565867 succeeded. Prod heads 5565868 and
-  prod KNN/RF 5565869 FAILED (allowed_roots bug, fixed in stage 15) and
-  wrote nothing -- resubmit with:
-    sbatch jobs/sbatch_prod_heads_nested_seed2_v1_pbn.sh
-    sbatch jobs/sbatch_prod_knn_rf_nested_seed2_v1_pbn.sh
-  (no --dependency needed). Watch these finish before anything below.
-- Watch the group file quota (`lfs quota -g sk036 /capstor/store/cscs/ska/sk036`)
-  while the resubmitted jobs run -- was 26796/50000 with the estimated
-  remaining chain fitting comfortably as of stage 13, but other sk036
-  projects' own usage is outside this pipeline's control and could move
-  the ceiling.
-- compare_pbn_selection.py has already been run (stage 15): 41/50
-  selections changed, RF_projection notably unchanged (0/5) -- see stage
-  15 for the full breakdown. Once prod heads/KNN-RF finish, run the final
-  check_nested_production.py --check all + summarise_production_seed2.py
-  --layout nested audit -- this is what will actually EXERCISE stage 14's
-  new write_input_comparison_csv_nested()/task-column code for the first
-  time against real data; merge_rankme_csv.py has already been run
-  (stage 14, results in).
-- Once production_nested_seed2_pbn/summary/ exists: actually execute
-  notebooks/classification_nested.ipynb (nbconvert --execute --inplace,
-  same convention as classification_v2.ipynb). Sections 3/4/5 were
-  patched (stage 14) to point at the right data and filter correctly,
-  but never run -- this will be the first real check that those patches
-  actually work end to end, not just ast.parse()-clean. Section 6 (ROC/
-  PR/calibration) was explicitly left untouched/out of scope and will
-  still raise on the old v2 path if run.
-- scripts/compare_pbn_selection.py's diff output decides whether the
-  pbn-recalibrated tuning grid actually picked DIFFERENT hyperparameters
-  than the pre-recalibration one — worth a quick look once available,
-  independent of whether the final F1 numbers moved.
+- scripts/compare_pbn_selection.py's diff (stage 15: 41/50 selections
+  changed, RF_projection notably unchanged 0/5) was about HYPERPARAMETER
+  selection, not final F1 -- nothing in today's results check contradicts
+  it, but it hasn't been cross-referenced against the final numbers above
+  (e.g. whether the folds where selection changed are the same folds that
+  underperform).
 - Decide whether/how to use the per-group per-fold selections from stage 9
   downstream (e.g. a --split-mode final run of the winners, analogous to
   the BYOL final-backbone stage) — superseded in practice by stage 12's
@@ -799,6 +902,9 @@ Next steps (not started)
 - The wd=1e-1 dominance pattern across almost every group/fold selection
   (see stage 9) might be worth a dedicated sensitivity check before
   reporting it as "the" selected hyperparameter in any writeup.
+- Section 7 (label-fraction/hyperparameter sweep) and Section 8 (noise
+  robustness) in classification_nested.ipynb are explicitly NOT ported
+  ("pending v2 runs") -- markdown-only placeholder cells, no code to run.
 - claude/handover-nested-cv.md (this file) did not exist on disk before
   2026-12-06 — it was reconstructed from conversation history at the user's
   request. If a differently-detailed version existed elsewhere, reconcile.

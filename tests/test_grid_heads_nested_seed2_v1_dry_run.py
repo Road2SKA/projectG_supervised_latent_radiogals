@@ -13,6 +13,13 @@ original version of this job pointed at grids_nested_seed2_v1/heads and
 every one of its 2160 runs failed immediately with that guard's sys.exit --
 see jobs/sbatch_grid_heads_nested_seed2_v1.sh's current GRID_DIR).
 
+Script itself moved to jobs/_archive/ (2026-12-08 job-script archiving
+pass) -- superseded by jobs/sbatch_grid_heads_nested_seed2_v1_pbn.sh, which
+reruns the identical grid against precise-BN-recalibrated backbones. Kept
+running (not skipped) since the resolution logic this test exercises is
+still correct and the data it reads (grid_byol/selection/,
+grid_byol/tuningview/) was not archived.
+
 Only ever sets DRY_RUN=1, which makes the script print every train_head.py
 command (and the --run-dir it resolved per fold) without running python or
 touching disk -- safe to run on the login node. Resumability (SKIP if
@@ -28,7 +35,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = REPO_ROOT / "jobs" / "sbatch_grid_heads_nested_seed2_v1.sh"
+SCRIPT = REPO_ROOT / "jobs" / "_archive" / "sbatch_grid_heads_nested_seed2_v1.sh"
 SCORING_DIR = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT/outputs/grid_byol/selection")
 N_ARRAY_TASKS = 8
 EXPECTED_TOTAL_COMBOS = 2160

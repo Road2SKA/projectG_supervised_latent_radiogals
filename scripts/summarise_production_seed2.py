@@ -176,7 +176,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from suplat.data.label_sets import filter_dataset_rows, is_pure_label_set
 from suplat.display_names import DISPLAY_NAMES
-from suplat.eval.paired_stats import paired_comparison
+from suplat.eval.paired_stats import holm_correction, paired_comparison
 import check_nested_production as cnp
 
 DEFAULT_DATA_DIR = Path("/users/mbredber/p3_SUPLAT/data/preprocessed/lotss")
@@ -536,6 +536,33 @@ def _mean_n_train_test(persist_dir, n_folds=5):
         n_train.append(len(np.load(split_dir / "train_idx.npy")))
         n_test.append(len(np.load(split_dir / "test_idx.npy")))
     return float(np.mean(n_train)), float(np.mean(n_test))
+
+
+def _mean_n_train_test_final(n_folds=5):
+    """Nested-layout Nadeau & Bengio n_train/n_test term -- REVERTED
+    (2026-12-08) to a constant, after a short-lived version of this
+    function read the ACTUAL per-(fold, f) train_final_idx_f{f}.npy size.
+    That seemed like a more "faithful" n_train but was statistically
+    wrong: the NB correction term 1/k + n_test/n_train models the
+    CORRELATION between fold-wise error estimates induced by the outer
+    k-fold partition's overlapping training sets -- for a plain k-way
+    split of ONE fixed dataset, fold i's and fold j's training sets
+    overlap in a way fully determined by k alone (train = (k-1)/k of the
+    data, test = 1/k, so n_test/n_train = 1/(k-1) regardless of dataset
+    size). That overlap structure is fixed by which ROWS are held out as
+    test per fold -- it does NOT change when a label fraction f
+    subsamples WITHIN each fold's training set: the held-out test rows
+    (and therefore the fold-to-fold correlation) are identical regardless
+    of f. The train_final_idx_f{f}.npy version inflated the correction by
+    up to ~20x at f=0.05 (using the much smaller fractioned-pool size as
+    if it were the structural overlap denominator), which modelled
+    nothing real about the CV correlation structure -- it just made
+    low-f comparisons look far more significant than they are.
+
+    Returns (n_train, n_test) = (n_folds - 1, 1) -- i.e. ANY two values
+    whose ratio is exactly 1/(n_folds-1); for n_folds=5 this gives
+    n_test/n_train = 1/4 = 0.25, hence correction = 1/5 + 1/4 = 0.45."""
+    return float(n_folds - 1), 1.0
 
 
 def _ordered_fold_metrics(cell_rows, n_folds=5):
@@ -987,26 +1014,55 @@ def write_paired_csv_nested(rows, persist_dir, path):
     f) -- e.g. "wsup" and "fri_vs_frii" both at sw=0.1/f=1/encoder --
     produce IDENTICAL comparison strings. Consumers (e.g.
     plot_forest_seed2_nested.py) must filter on (comparison, metric, task)
-    together, never (comparison, metric) alone."""
-    n_train_mean, n_test_mean = _mean_n_train_test(persist_dir)
+    together, never (comparison, metric) alone.
 
+    Nadeau-Bengio n_train/n_test: the constant _mean_n_train_test_final()
+    term (see its own docstring for why this is a fixed k-dependent
+    constant, not something read per-f from split files).
+
+    Holm correction (2026-12-08, revised): each row carries "family" (one
+    of "heads_vs_supervised" or "sw_vs_sw0" -- the two loops below), "sw"
+    and "f" (so the Holm-pool filter below doesn't need to regex-parse
+    "comparison"), and "p_holm". Per the explicit requirement ("one row
+    per distinct hypothesis, on test macro F1 only"), p_holm is computed
+    over a RESTRICTED pool within each family, never every row tagged
+    with that family name:
+      - heads_vs_supervised: metric=="Macro F1" AND sw==0.0 only -- the
+        single canonical "SSL baseline (no added supervision) vs
+        Supervised" comparison per (task, group, f); sw>0-vs-Supervised
+        rows (metric=="Macro F1" too, just a different sw) and every
+        per-class-F1 row are still written to paired.csv (nothing here is
+        deleted), just excluded from this family's Holm pool -- their
+        own p_holm is left blank/NaN.
+      - sw_vs_sw0: metric=="Macro F1" only (already sw>0-only by
+        construction -- the loop below skips sw==0.0 entirely).
+    Expected pool sizes (printed below): heads_vs_supervised ~= sum over
+    tasks of (groups present in that task) x (f values present in that
+    task); sw_vs_sw0 ~= sum over tasks of (groups) x (sw>0 values
+    present) x (f values present). "p"/"p_uncorrected"/"p_wilcoxon" are
+    untouched (uncorrected for multiplicity, as always)."""
     by_cell = defaultdict(list)
     for r in rows:
         by_cell[(r["task"], r["model"], r.get("input"), r["sw"], r["f"])].append(r)
 
     out_rows = []
     skipped = []
+    n_train_mean, n_test_mean = _mean_n_train_test_final()
 
-    def _add(key_a, key_b, comparison, task):
+    def _add(key_a, key_b, comparison, task, family):
         rows_a, rows_b = by_cell.get(key_a, []), by_cell.get(key_b, [])
         vals_a, vals_b = _ordered_fold_metrics(rows_a), _ordered_fold_metrics(rows_b)
         if vals_a is None or vals_b is None:
             skipped.append((comparison, key_a, len(rows_a), key_b, len(rows_b)))
             return
+        sw, f = key_a[3], key_a[4]
         for metric in vals_a[0]:
             diffs = np.array([vals_a[k][metric] - vals_b[k][metric] for k in range(5)])
             row = paired_comparison(diffs, n_train_mean, n_test_mean, comparison, metric)
             row["task"] = task
+            row["family"] = family
+            row["sw"] = sw
+            row["f"] = f
             out_rows.append(row)
 
     non_sup_keys = sorted(
@@ -1018,30 +1074,44 @@ def write_paired_csv_nested(rows, persist_dir, path):
         sup_task = "fractions" if task == "wsup" else task
         sup_key = (sup_task, "supervised", None, None, f)
         comparison = f"{MODEL_DISPLAY[model]} ({input_}, sw={sw:g}, f={f:g}) vs Supervised"
-        _add((task, model, input_, sw, f), sup_key, comparison, task)
+        _add((task, model, input_, sw, f), sup_key, comparison, task, "heads_vs_supervised")
 
     for task, model, input_, sw, f in non_sup_keys:
         if sw == 0.0:
             continue
         sw0_key = (task, model, input_, 0.0, f)
         comparison = f"{MODEL_DISPLAY[model]} ({input_}, f={f:g}): sw={sw:g} vs sw=0"
-        _add((task, model, input_, sw, f), sw0_key, comparison, task)
+        _add((task, model, input_, sw, f), sw0_key, comparison, task, "sw_vs_sw0")
+
+    def _holm_pool(family):
+        return [i for i, r in enumerate(out_rows)
+                if r["family"] == family and r["metric"] == "Macro F1"
+                and (family != "heads_vs_supervised" or r["sw"] == 0.0)]
+
+    print("\nHolm family sizes (one row per distinct hypothesis, test macro F1 only):")
+    for family in ("heads_vs_supervised", "sw_vs_sw0"):
+        idx = _holm_pool(family)
+        print(f"  {family}: {len(idx)}")
+        if not idx:
+            continue
+        holm_p = holm_correction([out_rows[i]["p"] for i in idx])
+        for i, hp in zip(idx, holm_p):
+            out_rows[i]["p_holm"] = float(hp)
 
     if skipped:
         print(f"\n{len(skipped)} paired comparison(s) skipped (incomplete fold data, need 5 each):")
         for comparison, key_a, n_a, key_b, n_b in skipped:
             print(f"  {comparison}: {key_a}={n_a} folds, {key_b}={n_b} folds")
 
-    fieldnames = ["task", "comparison", "metric", "mean_diff", "ci_lo", "ci_hi", "n_pos",
-                  "p_pos", "diffs", "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr",
-                  "t", "p", "df"]
+    fieldnames = ["task", "family", "sw", "f", "comparison", "metric", "mean_diff", "ci_lo",
+                  "ci_hi", "n_pos", "p_pos", "diffs", "p_uncorrected", "p_wilcoxon", "std_diff",
+                  "se_corr", "t", "p", "p_holm", "df"]
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for row in out_rows:
-            out = dict(row)
-            out["diffs"] = json.dumps(out["diffs"].tolist())
-            writer.writerow(out)
+            writer.writerow({fn: (json.dumps(row["diffs"].tolist()) if fn == "diffs" else row.get(fn, ""))
+                              for fn in fieldnames})
     return out_rows, skipped
 
 
@@ -1057,9 +1127,16 @@ def write_input_comparison_csv_nested(rows, persist_dir, path):
     parallel groups for every cell (see module docstring), not one input
     pre-selected per head. Supervised is excluded (no --input axis).
     Each row also carries an explicit "task" and "f" column (v2's version
-    has neither as a real axis, since both were fixed constants there)."""
-    n_train_mean, n_test_mean = _mean_n_train_test(persist_dir)
+    has neither as a real axis, since both were fixed constants there).
 
+    n_train/n_test use the constant _mean_n_train_test_final() term (see
+    its docstring). Each "paired" row also carries "family" (constant
+    "encoder_vs_projection"), and "p_holm" -- the Holm-corrected NB p,
+    computed over the RESTRICTED pool sw==0.0 AND f==1.0 only (one row
+    per distinct hypothesis -- metric is always "Macro F1" here already,
+    so no further metric filter is needed, unlike paired.csv). Rows
+    outside that canonical point are still written (nothing deleted),
+    just left with a blank/NaN p_holm."""
     by_cell = defaultdict(list)
     for r in rows:
         if r["model"] == "supervised" or r.get("input") not in INPUT_VALUES:
@@ -1101,20 +1178,34 @@ def write_input_comparison_csv_nested(rows, persist_dir, path):
         if vals_proj is None or vals_enc is None:
             print(f"WARNING: [{task}] {comparison}: skipped -- incomplete fold data")
             continue
+        n_train_mean, n_test_mean = _mean_n_train_test_final()
         diffs = np.array(vals_proj) - np.array(vals_enc)
         paired_row = paired_comparison(diffs, n_train_mean, n_test_mean, comparison, "Macro F1")
-        paired_row["diffs"] = json.dumps(paired_row["diffs"].tolist())
+        paired_row["family"] = "encoder_vs_projection"
         out_rows.append({"row_type": "paired", "task": task, "model": model, "sw": sw, "f": f,
                           **paired_row})
 
+    # Holm pool: one row per distinct hypothesis -- the canonical sw=0,
+    # f=1 comparison point only (metric is always "Macro F1" here).
+    holm_idx = [i for i, r in enumerate(out_rows)
+                if r["row_type"] == "paired" and r["sw"] == 0.0 and r["f"] == 1.0]
+    print(f"\nHolm family size (encoder_vs_projection, sw=0/f=1 only): {len(holm_idx)}")
+    if holm_idx:
+        holm_p = holm_correction([out_rows[i]["p"] for i in holm_idx])
+        for i, hp in zip(holm_idx, holm_p):
+            out_rows[i]["p_holm"] = float(hp)
+
     fieldnames = ["row_type", "task", "model", "sw", "f", "input", "metric", "mean", "lo", "hi",
-                  "n_folds", "comparison", "mean_diff", "ci_lo", "ci_hi", "n_pos", "p_pos", "diffs",
-                  "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr", "t", "p", "df"]
+                  "n_folds", "comparison", "family", "mean_diff", "ci_lo", "ci_hi", "n_pos",
+                  "p_pos", "diffs", "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr", "t",
+                  "p", "p_holm", "df"]
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for row in out_rows:
-            writer.writerow({fn: row.get(fn, "") for fn in fieldnames})
+            writer.writerow({fn: (json.dumps(row["diffs"].tolist()) if fn == "diffs" and "diffs" in row
+                                   else row.get(fn, ""))
+                              for fn in fieldnames})
     return out_rows
 
 

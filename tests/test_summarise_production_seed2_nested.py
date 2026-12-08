@@ -40,6 +40,13 @@ def _make_dataset(persist_root):
         train_idx = np.array([i for i in range(n) if i not in test_idx], dtype=np.int64)
         np.save(split_dir / "test_idx.npy", test_idx)
         np.save(split_dir / "train_idx.npy", train_idx)
+        # _mean_n_train_test_final() reads train_final_idx_f{f}.npy (the
+        # file --split-mode final actually trains on), not train_idx.npy --
+        # every test in this module uses f=1.0, so train_idx.npy itself is
+        # a fine stand-in for THAT f (see test_paired_csv_nested_uses_f_
+        # specific_n_train below for an f=0.1-sized fixture that exercises
+        # the actual f-dependence of this file).
+        np.save(split_dir / "train_final_idx_f1.npy", train_idx)
     return labels
 
 
@@ -215,6 +222,36 @@ def test_paired_csv_nested_both_comparison_families(persist_root):
         assert "p" in r and "p_wilcoxon" in r
         assert not np.isnan(r["p_wilcoxon"]) or np.allclose(r["diffs"], 0.0)
 
+    # every row carries its family/sw/f tags; p_holm is restricted to the
+    # Macro-F1-only Holm pool (sw==0.0 for heads_vs_supervised) -- a
+    # per-class-F1 row, or a sw>0-vs-Supervised Macro F1 row, legitimately
+    # has NO p_holm (never part of any Holm family).
+    for r in out_rows:
+        assert r["family"] in ("heads_vs_supervised", "sw_vs_sw0")
+        in_holm_pool = (r["metric"] == "Macro F1"
+                        and (r["family"] != "heads_vs_supervised" or r["sw"] == 0.0))
+        if not in_holm_pool:
+            assert "p_holm" not in r
+            continue
+        if np.isnan(r["p"]):
+            assert np.isnan(r["p_holm"])
+        else:
+            assert r["p_holm"] >= r["p"] - 1e-9
+    families_seen = {r["family"] for r in out_rows}
+    assert families_seen == {"heads_vs_supervised", "sw_vs_sw0"}
+    # this fixture's sw=0.1-vs-Supervised row (metric Macro F1) IS in the
+    # pool for sw_vs_sw0 but NOT for heads_vs_supervised's own sw=0.1 row
+    # (that family only pools sw=0) -- confirms the restriction is real,
+    # not vacuously true because no sw>0 rows exist in this fixture.
+    sw01_vs_sup = [r for r in out_rows if r["family"] == "heads_vs_supervised"
+                   and r["metric"] == "Macro F1" and r["sw"] == 0.1]
+    assert sw01_vs_sup and "p_holm" not in sw01_vs_sup[0]
+
+    import csv as _csv
+    with open(tmp_path / "paired.csv") as fh:
+        header = next(_csv.reader(fh))
+    assert "family" in header and "p_holm" in header and "sw" in header and "f" in header
+
 
 def test_paired_csv_nested_reports_incomplete_comparison_as_skipped(persist_root, capsys):
     tmp_path, labels = persist_root
@@ -292,6 +329,81 @@ def test_paired_csv_nested_task_disambiguates_colliding_comparison_strings(persi
     assert len(sw_vs_0) == 2
 
 
+def test_paired_csv_nested_holm_correction_matches_manual_computation(persist_root):
+    """The "family" grouping actually drives the Holm correction -- re-run
+    suplat.eval.paired_stats.holm_correction() by hand over exactly the
+    p-values reported for each family and check write_paired_csv_nested()
+    produced the SAME adjusted values (not just "p_holm >= p")."""
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        bb_sw1 = _backbone_dir(tmp_path, "cfgA", "0.1", "1", labelfix=True, fold=fold)
+        for group in ("Linear_encoder", "MLP1_encoder"):
+            _make_run(tmp_path, labels, "wsup", group, "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+            _make_run(tmp_path, labels, "wsup", group, "sw0.1_f1_labelfix", fold, 1.0, run_dir=bb_sw1)
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows, _skipped = sps.write_paired_csv_nested(rows, tmp_path, tmp_path / "paired.csv")
+
+    from suplat.eval.paired_stats import holm_correction
+    for family in ("heads_vs_supervised", "sw_vs_sw0"):
+        fam_rows = [r for r in out_rows if r["family"] == family and r["metric"] == "Macro F1"
+                    and (family != "heads_vs_supervised" or r["sw"] == 0.0)]
+        assert len(fam_rows) > 1, f"expected multiple rows in family {family}'s Holm pool for a real test"
+        expected = holm_correction([r["p"] for r in fam_rows])
+        for r, exp_p in zip(fam_rows, expected):
+            assert r["p_holm"] == pytest.approx(exp_p, nan_ok=True)
+
+
+def test_paired_csv_nested_n_train_test_is_constant_regardless_of_f(persist_root):
+    """The Nadeau-Bengio n_test/n_train term must be the FIXED k-dependent
+    constant 1/(k-1) (k=5 -> 0.25, correction 1/5+1/4=0.45) for EVERY
+    comparison, regardless of f -- not something read per-f from
+    train_final_idx_f{f}.npy (a short-lived, reverted refinement: the
+    correction models the outer-CV fold-overlap structure, which a label
+    fraction doesn't change -- see _mean_n_train_test_final()'s
+    docstring). Checks both a small-f and f=1 comparison give the IDENTICAL
+    se_corr, matching corrected_resampled_ttest() called by hand with the
+    constant (4.0, 1.0)."""
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        _make_run(tmp_path, labels, "fractions", "Linear_encoder", "sw0.0_f0.1", fold, 0.1, run_dir=bb_sw0)
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f0.1", fold, 0.1)
+        _make_run(tmp_path, labels, "fractions", "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows, skipped = sps.write_paired_csv_nested(rows, tmp_path, tmp_path / "paired.csv")
+    assert skipped == []
+
+    row_f01 = next(r for r in out_rows if r["metric"] == "Macro F1"
+                   and r["family"] == "heads_vs_supervised" and r["f"] == 0.1)
+    row_f1 = next(r for r in out_rows if r["metric"] == "Macro F1"
+                  and r["family"] == "heads_vs_supervised" and r["f"] == 1.0)
+
+    from suplat.eval.paired_stats import corrected_resampled_ttest
+    for row in (row_f01, row_f1):
+        _, _, se_expected, _, p_expected, _ = corrected_resampled_ttest(row["diffs"], 4.0, 1.0)
+        assert row["se_corr"] == pytest.approx(se_expected)
+        assert row["p"] == pytest.approx(p_expected, nan_ok=True)
+
+    # The underlying diffs differ between the f=0.1 and f=1 fixtures (random
+    # per fold), so this isn't a tautology: the point is the SE FORMULA
+    # (n_train=4, n_test=1) is identical for both regardless of f.
+
+
+def test_mean_n_train_test_final_is_constant_1_over_k_minus_1():
+    n_train, n_test = sps._mean_n_train_test_final(n_folds=5)
+    assert n_test / n_train == pytest.approx(0.25)
+    assert 1.0 / 5 + n_test / n_train == pytest.approx(0.45)
+
+
 def test_input_comparison_csv_nested_per_input_and_paired_rows(persist_root):
     tmp_path, labels = persist_root
     prod_root = tmp_path / "outputs" / "production_nested_seed2"
@@ -318,11 +430,14 @@ def test_input_comparison_csv_nested_per_input_and_paired_rows(persist_root):
     assert paired[0]["task"] == "wsup"
     assert paired[0]["comparison"] == "Linear probe (sw=0, f=1): projection vs encoder"
     assert "mean_diff" in paired[0]
+    assert paired[0]["family"] == "encoder_vs_projection"
+    # a single-row family: Holm correction over m=1 is a no-op (p_holm == p).
+    assert paired[0]["p_holm"] == pytest.approx(paired[0]["p"], nan_ok=True)
 
     import csv as _csv
     with open(tmp_path / "input_comparison.csv") as fh:
         header = next(_csv.reader(fh))
-    assert "task" in header and "f" in header
+    assert "task" in header and "f" in header and "family" in header and "p_holm" in header
 
 
 def test_input_comparison_csv_nested_excludes_supervised(persist_root):

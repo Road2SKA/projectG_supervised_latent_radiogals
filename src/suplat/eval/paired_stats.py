@@ -110,3 +110,43 @@ def paired_comparison(diffs, n_train, n_test, comparison, metric):
         se_corr=se, ci_lo=ci_lo, ci_hi=ci_hi, n_pos=n_pos, p_pos=p_pos,
         t=t_stat, p=p_val, df=df, p_uncorrected=p_uncorrected, p_wilcoxon=p_wilcoxon,
     )
+
+
+def holm_correction(pvals):
+    """Holm (1979) step-down Bonferroni correction over a family of
+    hypotheses. `pvals` (array-like, any order) are the within-family
+    p-values to correct JOINTLY -- the family boundary (which p-values get
+    pooled together before sorting) is entirely the caller's choice, not
+    this function's; call it once per family, never once over everything.
+
+    Algorithm: sort ascending p(1) <= ... <= p(m); adjusted p~(i) =
+    max_{j<=i} min(1, (m - j + 1) * p(j)) -- i.e. multiply the i-th
+    smallest p-value by its own rank-based factor (m - i + 1), then take
+    a running maximum from the smallest p-value upward so the adjusted
+    sequence is non-decreasing (Holm's own monotonicity requirement --
+    without it a less-significant raw p-value could end up with a SMALLER
+    adjusted p-value than a more-significant one, which would make "reject
+    H_i iff adjusted p_i <= alpha" an inconsistent decision rule). Returns
+    an array the same length and ORDER as `pvals` (not sorted).
+
+    NaN p-values (e.g. a tied-diffs Wilcoxon cell, or p_uncorrected with
+    se==0) are passed through as NaN and excluded from both the ranking
+    and the family size m -- a NaN contributes no information and must not
+    silently shrink everyone else's multiplier by inflating m, nor should
+    it ever come out non-NaN itself.
+    """
+    pvals = np.asarray(pvals, dtype=float)
+    n = len(pvals)
+    adjusted = np.full(n, np.nan)
+    valid = np.flatnonzero(~np.isnan(pvals))
+    m = len(valid)
+    if m == 0:
+        return adjusted
+
+    order = valid[np.argsort(pvals[valid])]          # ascending, valid entries only
+    sorted_p = pvals[order]
+    factors = m - np.arange(m)                       # m, m-1, ..., 1
+    holm = np.minimum(sorted_p * factors, 1.0)
+    holm = np.maximum.accumulate(holm)                # enforce non-decreasing (Holm's step-down)
+    adjusted[order] = holm
+    return adjusted

@@ -33,7 +33,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-HEADS_JOB = REPO_ROOT / "jobs" / "sbatch_prod_heads_nested_seed2_v1.sh"
+HEADS_JOB = REPO_ROOT / "jobs" / "_archive" / "sbatch_prod_heads_nested_seed2_v1.sh"
 SUPERVISED_JOB = REPO_ROOT / "jobs" / "sbatch_prod_supervised_nested_seed2_v1.sh"
 TRAIN_HEAD = REPO_ROOT / "scripts" / "train_head.py"
 TRAIN_SUPERVISED = REPO_ROOT / "scripts" / "train_supervised.py"
