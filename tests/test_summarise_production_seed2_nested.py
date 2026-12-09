@@ -351,7 +351,8 @@ def test_paired_csv_nested_holm_correction_matches_manual_computation(persist_ro
     from suplat.eval.paired_stats import holm_correction
     for family in ("heads_vs_supervised", "sw_vs_sw0"):
         fam_rows = [r for r in out_rows if r["family"] == family and r["metric"] == "Macro F1"
-                    and (family != "heads_vs_supervised" or r["sw"] == 0.0)]
+                    and (family != "heads_vs_supervised" or r["sw"] == 0.0)
+                    and (family != "sw_vs_sw0" or not (r["task"] == "fractions" and r["f"] == 1.0))]
         assert len(fam_rows) > 1, f"expected multiple rows in family {family}'s Holm pool for a real test"
         expected = holm_correction([r["p"] for r in fam_rows])
         for r, exp_p in zip(fam_rows, expected):
@@ -402,6 +403,37 @@ def test_mean_n_train_test_final_is_constant_1_over_k_minus_1():
     n_train, n_test = sps._mean_n_train_test_final(n_folds=5)
     assert n_test / n_train == pytest.approx(0.25)
     assert 1.0 / 5 + n_test / n_train == pytest.approx(0.45)
+
+
+def test_paired_csv_nested_sw_vs_sw0_excludes_fractions_f1_duplicate(persist_root):
+    """fractions' own f=1 cell is the SAME underlying run as wsup's f=1 cell
+    (2026-12-09 fix) -- the sw_vs_sw0 Holm pool must count that hypothesis
+    once (via wsup), not twice (via wsup AND fractions). Both rows still
+    get WRITTEN to paired.csv (nothing deleted) -- only fractions' f=1 row
+    is excluded from the Holm pool (no p_holm)."""
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        bb_sw1 = _backbone_dir(tmp_path, "cfgA", "0.1", "1", labelfix=True, fold=fold)
+        for task in ("wsup", "fractions"):
+            _make_run(tmp_path, labels, task, "Linear_encoder", "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+            _make_run(tmp_path, labels, task, "Linear_encoder", "sw0.1_f1_labelfix", fold, 1.0, run_dir=bb_sw1)
+        _make_run(tmp_path, labels, "fractions", "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows, _skipped = sps.write_paired_csv_nested(rows, tmp_path, tmp_path / "paired.csv")
+
+    sw_vs_0 = [r for r in out_rows if r["family"] == "sw_vs_sw0" and r["metric"] == "Macro F1"
+               and r["comparison"].endswith("sw=0.1 vs sw=0")]
+    by_task = {r["task"]: r for r in sw_vs_0}
+    assert set(by_task) == {"wsup", "fractions"}
+
+    assert "p_holm" in by_task["wsup"]
+    assert "p_holm" not in by_task["fractions"]
+    # both rows still carry the real stats (nothing deleted, just excluded from Holm).
+    assert "mean_diff" in by_task["fractions"] and "p" in by_task["fractions"]
 
 
 def test_input_comparison_csv_nested_per_input_and_paired_rows(persist_root):
@@ -490,3 +522,63 @@ def test_main_nested_end_to_end_writes_all_outputs_and_reports_missing(persist_r
     assert (summary_dir / "paired.csv").is_file()
     assert (summary_dir / "table_nested_wsup.tex").is_file()
     assert (summary_dir / "input_comparison.csv").is_file()
+    assert (summary_dir / "pooled_tests.csv").is_file()
+
+
+def test_pooled_tests_csv_two_rows_and_diffs_match_manual_pooling(persist_root):
+    """write_pooled_tests_csv() pools PER FOLD FIRST (over heads x inputs x
+    {wsup,fri_vs_frii,multilabel}), THEN runs one NB test on the 5 resulting
+    fold-level values -- recompute that per-fold pooling by hand from the
+    loaded rows and check it matches each row's own "diffs" exactly (not
+    just "2 rows exist")."""
+    tmp_path, labels = persist_root
+    prod_root = tmp_path / "outputs" / "production_nested_seed2"
+
+    models = ["Linear", "MLP1", "MLP2"]
+    inputs = ["encoder", "projection"]
+    tasks = ["wsup", "fri_vs_frii", "multilabel"]
+    sup_tasks = ["fractions", "fri_vs_frii", "multilabel"]  # wsup's Supervised cell lives under "fractions"
+
+    for fold in range(N_FOLDS):
+        bb_sw0 = _backbone_dir(tmp_path, "cfgA", "0.0", "1", labelfix=False, fold=fold)
+        bb_sw1 = _backbone_dir(tmp_path, "cfgA", "0.1", "1", labelfix=True, fold=fold)
+        for task in tasks:
+            for model in models:
+                for input_ in inputs:
+                    group = f"{model}_{input_}"
+                    _make_run(tmp_path, labels, task, group, "sw0.0_f1", fold, 1.0, run_dir=bb_sw0)
+                    _make_run(tmp_path, labels, task, group, "sw0.1_f1_labelfix", fold, 1.0, run_dir=bb_sw1)
+        for sup_task in sup_tasks:
+            _make_run(tmp_path, labels, sup_task, "Supervised", "f1", fold, 1.0)
+
+    rows = sps.load_rows_nested(prod_root, tmp_path)
+    out_rows = sps.write_pooled_tests_csv(rows, tmp_path / "pooled_tests.csv")
+    assert len(out_rows) == 2
+    assert out_rows[0]["comparison"].endswith("sw=0.1 vs sw=0")
+    assert out_rows[1]["comparison"].endswith("sw=0 vs Supervised")
+
+    # Manual per-fold pooling, independent of write_pooled_tests_csv()'s own code.
+    f1 = {}  # (task, model, input, sw, fold) -> test_macro_f1
+    sup = {}  # (task, fold) -> test_macro_f1
+    for r in rows:
+        if r["model"] == "supervised":
+            sup[(r["task"], r["fold"])] = r["test_macro_f1"]
+        else:
+            f1[(r["task"], r["model"], r["input"], r["sw"], r["fold"])] = r["test_macro_f1"]
+
+    model_keys = ["linear", "mlp256", "mlp512x256"]
+    expected_sw_diffs, expected_sup_diffs = [], []
+    for fold in range(N_FOLDS):
+        sw_vals, sup_vals = [], []
+        for task in tasks:
+            sup_task = "fractions" if task == "wsup" else task
+            for model in model_keys:
+                for input_ in inputs:
+                    sw_vals.append(f1[(task, model, input_, 0.1, fold)] - f1[(task, model, input_, 0.0, fold)])
+                    sup_vals.append(f1[(task, model, input_, 0.0, fold)] - sup[(sup_task, fold)])
+        expected_sw_diffs.append(float(np.mean(sw_vals)))
+        expected_sup_diffs.append(float(np.mean(sup_vals)))
+
+    np.testing.assert_allclose(out_rows[0]["diffs"], expected_sw_diffs)
+    np.testing.assert_allclose(out_rows[1]["diffs"], expected_sup_diffs)
+    assert out_rows[0]["df"] == 4  # k=5 folds -> df=4, same NB convention as everywhere else

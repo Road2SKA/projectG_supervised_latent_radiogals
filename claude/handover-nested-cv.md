@@ -1238,6 +1238,95 @@ dependency on it has been eliminated.
 Full suite: 352 passed, 40 skipped (same 2 pre-existing unrelated
 failures) -- unchanged, since no test exercises either touched file.
 
+20. Per-fold own-backbone for notebook cross-fold stats; Holm dedup; pooled
+    post hoc test (2026-12-09, same-session follow-up to stage 19)
+---------------------------------------------------------------------------
+a. classification_nested.ipynb: stage 19's fold-1/lrconst anchor is correct
+   for SINGLE-BACKBONE figures (UMAP, clustering -- "which one checkpoint
+   do we visualize" has no other sensible answer), but WRONG for any cell
+   computing a genuine cross-fold statistic (cells 20/26's pairwise-
+   distance/clustering-quality sw sweeps, cell 35's nDCG compact pull) --
+   those must average over all 5 REAL outer folds, each using ITS OWN
+   v1-selected config (lrconst for 1/2/4, lrstep for 0/3), not force all 5
+   onto lrconst (which only has 3). Fixed by adding `per_fold_run_dir`
+   (new code appended to the END of cell 14, not a new cell -- keeps cell
+   indices stable) that reads each fold's own selected_config from
+   grid_byol/selection/selection_v1_fold<i>.json and globs that CONFIG's
+   own sw-variant dirs under final_byol/byol_runs/ (reusing the same glob+
+   regex technique cell 14 already uses for the anchor, rather than hand-
+   formatting sw floats, which has real formatting quirks -- sw=0.0 is
+   "sw0.0" but sw=1.0 is "sw1", not "sw1.0"). Verified directly against
+   the real filesystem before wiring it in: 30/30 (5 folds x 6 sw) pairs
+   resolve, each to the CORRECT per-fold config's own cross_val_<fold>.
+   Cells 20/26 rewired to use per_fold_run_dir instead of the anchor +
+   cross_val_{_k}; cell 35's 3-level nested loop (family dirs -> seed dirs
+   -> fold dirs) collapsed to a single loop over per_fold_run_dir.items()
+   (per_fold_run_dir already resolves straight to the right cross_val dir,
+   no re-derivation needed). Restored cell 35's hard assert back to
+   `== 5` (both the one it already had, and the diagnostic print loop
+   underneath it, and every "fold 0"/"cross_val_0" stale comment left
+   over from stage 19's own edits -- a thorough re-grep across ALL 61
+   cells found and fixed every remaining stale reference, not just the
+   ones in the 3 cells directly asked about). Every touched cell
+   ast.parse()s cleanly; 61 cells total, unchanged (all edits were
+   in-place content changes to existing cells' source arrays, not new
+   cell objects -- avoids the index-shifting risk of actually inserting
+   a new cell). Not executed yet -- see (d).
+
+b. scripts/summarise_production_seed2.py's write_paired_csv_nested():
+   sw_vs_sw0 Holm pool was double-counting -- task="fractions" at f=1 is
+   the SAME underlying run as task="wsup" at f=1 (literally identical
+   data, just filed under two task names), so every (model, input, sw>0)
+   hypothesis at f=1 was being counted twice. Fixed: pool now excludes
+   task=="fractions" rows at f==1.0 (kept wsup's own f=1 rows, since wsup
+   has no OTHER f value and is therefore the non-duplicated carrier).
+   Rows themselves are NOT deleted from paired.csv, same "exclude from
+   pool, keep the row" philosophy as every other Holm exclusion already
+   in this function -- fractions/f=1 rows just get no p_holm. New family
+   sizes: heads_vs_supervised unchanged at 52; sw_vs_sw0 158 -> 146
+   (exactly the 12 removed rows = 6 groups
+   (Linear/MLP1/MLP2 x 2 inputs) x 2 sw>0 values (0.05, 0.1) at f=1,
+   confirmed by direct count). encoder_vs_projection unchanged at 14.
+
+c. New scripts/summarise_production_seed2.py's write_pooled_tests_csv()
+   -> summary/pooled_tests.csv (2 rows), wired into main_nested(). TWO
+   EXPLORATORY, POST HOC tests -- NOT part of either Holm family above,
+   NOT Holm-corrected, NOT pre-registered; the decision to pool exactly
+   these axes (heads x inputs x {wsup,fri_vs_frii,multilabel}, task=
+   fractions excluded for the same duplicate-of-wsup reason as (b)) was
+   made AFTER seeing the per-cell results in earlier turns, not planned
+   before data collection -- flag this prominently in any writeup that
+   cites either number. Mechanism: average PER FOLD FIRST (over 3 heads x
+   2 inputs x 3 tasks = 18 raw values per fold), THEN run ONE Nadeau-
+   Bengio test on the resulting 5 fold-level pooled values -- a
+   genuinely different (coarser, single-hypothesis, much higher-powered)
+   test than re-aggregating paired.csv's existing per-cell rows. Correctly
+   handles Supervised's own "wsup has no task of its own" quirk (its f=1
+   cell lives under task="fractions") via the same `_pooled_sup_task()`
+   redirect write_paired_csv_nested() already uses. Real result (1085/1085
+   production, re-run for real): sw=0.1 vs sw=0 pooled mean_diff=+0.0087,
+   5/5 folds positive, p=0.016 (significant, uncorrected -- this is a
+   single post hoc test, not part of either Holm family, so "uncorrected"
+   is also its final reported p, nothing further to correct against);
+   heads (sw=0) vs Supervised pooled mean_diff=-0.0077, p=0.457 (not
+   significant). New test: test_pooled_tests_csv_two_rows_and_diffs_match_manual_pooling
+   (recomputes the per-fold pooling independently from loaded rows, checks
+   it matches the function's own "diffs" output exactly, not just "2 rows
+   exist"). Full suite: 354 passed, 40 skipped (+2 from the new pooled-
+   tests + fractions-exclusion tests).
+
+d. Re-ran the real script TWICE this round and hit the exact trap stage
+   18's own note warned about: `--prod-dir production_nested_seed2_pbn`
+   (the old symlink name) no longer resolves since stage 18 removed that
+   symlink -- the script's own `prod_root.mkdir(parents=True, exist_ok=True)`
+   silently created a NEW, empty top-level dir with that name instead of
+   erroring, giving a confusing "0/1085 complete" rather than a clear
+   "not found". Caught it, removed the empty accidental directory (rmdir,
+   not rm -rf -- confirmed genuinely empty first), re-ran with
+   `--prod-dir final_classifiers` (the real, current name) both times.
+   classification_nested.ipynb itself was NOT re-executed this round --
+   still pending, see next steps.
+
 Next steps (not started)
 -------------------------
 - scripts/compare_pbn_selection.py's diff (stage 15: 41/50 selections

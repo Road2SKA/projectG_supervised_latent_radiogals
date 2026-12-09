@@ -1035,12 +1035,22 @@ def write_paired_csv_nested(rows, persist_dir, path):
         deleted), just excluded from this family's Holm pool -- their
         own p_holm is left blank/NaN.
       - sw_vs_sw0: metric=="Macro F1" only (already sw>0-only by
-        construction -- the loop below skips sw==0.0 entirely).
+        construction -- the loop below skips sw==0.0 entirely), AND
+        excludes task=="fractions" rows at f==1.0 (2026-12-09): fractions'
+        own f=1 cell is byte-for-byte the same underlying run as wsup's
+        f=1 cell (both read the identical production classifier run,
+        just filed under two task names), so pooling both would silently
+        double-count every (model, input, sw) hypothesis at f=1 twice.
+        wsup's f=1 rows are kept (wsup has no OTHER f value, so it is the
+        single, non-duplicated carrier of the f=1 hypothesis); fractions'
+        f=1 rows are still written to paired.csv, just excluded from this
+        family's Holm pool, same as every other excluded-but-kept row.
     Expected pool sizes (printed below): heads_vs_supervised ~= sum over
     tasks of (groups present in that task) x (f values present in that
     task); sw_vs_sw0 ~= sum over tasks of (groups) x (sw>0 values
-    present) x (f values present). "p"/"p_uncorrected"/"p_wilcoxon" are
-    untouched (uncorrected for multiplicity, as always)."""
+    present) x (f values present), MINUS fractions' own f=1 cells (already
+    counted via wsup). "p"/"p_uncorrected"/"p_wilcoxon" are untouched
+    (uncorrected for multiplicity, as always)."""
     by_cell = defaultdict(list)
     for r in rows:
         by_cell[(r["task"], r["model"], r.get("input"), r["sw"], r["f"])].append(r)
@@ -1086,7 +1096,8 @@ def write_paired_csv_nested(rows, persist_dir, path):
     def _holm_pool(family):
         return [i for i, r in enumerate(out_rows)
                 if r["family"] == family and r["metric"] == "Macro F1"
-                and (family != "heads_vs_supervised" or r["sw"] == 0.0)]
+                and (family != "heads_vs_supervised" or r["sw"] == 0.0)
+                and (family != "sw_vs_sw0" or not (r["task"] == "fractions" and r["f"] == 1.0))]
 
     print("\nHolm family sizes (one row per distinct hypothesis, test macro F1 only):")
     for family in ("heads_vs_supervised", "sw_vs_sw0"):
@@ -1256,6 +1267,101 @@ def write_tables_nested(means_rows, summary_dir):
     return written
 
 
+POOLED_HEAD_MODELS = ["linear", "mlp256", "mlp512x256"]
+POOLED_INPUTS = ["encoder", "projection"]
+# fractions excluded: its f=1 cell is byte-for-byte the same run as wsup's
+# f=1 cell (same reason write_paired_csv_nested()'s sw_vs_sw0 Holm pool
+# excludes it) -- pooling both here would silently double-weight every
+# (model, input) pair at f=1.
+POOLED_TASKS_F1 = ["wsup", "fri_vs_frii", "multilabel"]
+
+
+def _pooled_sup_task(task):
+    """Supervised has no "wsup" task of its own -- its f=1 cell lives
+    under task="fractions" (same convention as write_paired_csv_nested()
+    and write_table_seed2_selected()). fri_vs_frii/multilabel both have
+    their own genuine Supervised row under that same task name."""
+    return "fractions" if task == "wsup" else task
+
+
+def write_pooled_tests_csv(rows, path):
+    """Two EXPLORATORY, POST HOC pooled sensitivity tests (2026-12-09) --
+    NOT part of the per-(task,model,input,sw,f) Holm families in
+    write_paired_csv_nested(); not Holm-corrected; not pre-registered.
+    Averages PER FOLD FIRST (over heads x inputs x tasks, f=1), THEN runs
+    ONE Nadeau-Bengio test on the resulting 5 fold-level pooled values --
+    this is a fundamentally different (coarser, single-hypothesis) test
+    than anything in paired.csv, not a re-aggregation of it. See
+    claude/handover-nested-cv.md for why this is flagged post hoc (the
+    decision to pool this specific set of axes was made AFTER seeing the
+    per-cell results, not planned in advance).
+
+    Rows:
+      sw0.1_vs_sw0: per fold, mean over {linear,mlp256,mlp512x256} x
+        {encoder,projection} x {wsup,fri_vs_frii,multilabel} of
+        (sw=0.1 - sw=0) test_macro_f1 at f=1 -> 5 fold values -> one NB test.
+      heads_vs_supervised_sw0: same pooling axes, of (sw=0 head) -
+        Supervised test_macro_f1 at f=1 -> 5 fold values -> one NB test.
+    """
+    n_train_mean, n_test_mean = _mean_n_train_test_final()
+
+    head_f1 = {}  # (task, model, input, sw) -> {fold: test_macro_f1}
+    sup_f1 = {}   # task -> {fold: test_macro_f1}
+    for r in rows:
+        if r["f"] != 1.0:
+            continue
+        if r["model"] == "supervised":
+            if r["task"] in {_pooled_sup_task(t) for t in POOLED_TASKS_F1}:
+                sup_f1.setdefault(r["task"], {})[r["fold"]] = r["test_macro_f1"]
+        elif (r["task"] in POOLED_TASKS_F1 and r["model"] in POOLED_HEAD_MODELS
+              and r.get("input") in POOLED_INPUTS):
+            head_f1.setdefault((r["task"], r["model"], r["input"], r["sw"]), {})[r["fold"]] = r["test_macro_f1"]
+
+    def _pooled_per_fold(diff_fn):
+        per_fold = []
+        for fold in range(5):
+            vals = [v for v in (diff_fn(task, model, input_, fold)
+                                 for task in POOLED_TASKS_F1
+                                 for model in POOLED_HEAD_MODELS
+                                 for input_ in POOLED_INPUTS)
+                     if v is not None]
+            if len(vals) != len(POOLED_TASKS_F1) * len(POOLED_HEAD_MODELS) * len(POOLED_INPUTS):
+                print(f"WARNING: pooled test fold={fold}: expected "
+                      f"{len(POOLED_TASKS_F1) * len(POOLED_HEAD_MODELS) * len(POOLED_INPUTS)} "
+                      f"(task,model,input) values, got {len(vals)} -- some cell missing.")
+            per_fold.append(float(np.mean(vals)) if vals else float("nan"))
+        return per_fold
+
+    def _sw_diff(task, model, input_, fold):
+        a = head_f1.get((task, model, input_, 0.1), {}).get(fold)
+        b = head_f1.get((task, model, input_, 0.0), {}).get(fold)
+        return None if (a is None or b is None) else a - b
+
+    def _sup_diff(task, model, input_, fold):
+        a = head_f1.get((task, model, input_, 0.0), {}).get(fold)
+        b = sup_f1.get(_pooled_sup_task(task), {}).get(fold)
+        return None if (a is None or b is None) else a - b
+
+    out_rows = []
+    for comparison, diff_fn in (
+        ("pooled (heads x inputs x {wsup,fri_vs_frii,multilabel}, f=1): sw=0.1 vs sw=0", _sw_diff),
+        ("pooled (heads x inputs x {wsup,fri_vs_frii,multilabel}, f=1): sw=0 vs Supervised", _sup_diff),
+    ):
+        diffs = np.array(_pooled_per_fold(diff_fn))
+        row = paired_comparison(diffs, n_train_mean, n_test_mean, comparison, "Macro F1")
+        out_rows.append(row)
+
+    fieldnames = ["comparison", "metric", "mean_diff", "ci_lo", "ci_hi", "n_pos", "p_pos",
+                  "diffs", "p_uncorrected", "p_wilcoxon", "std_diff", "se_corr", "t", "p", "df"]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in out_rows:
+            writer.writerow({fn: (json.dumps(row["diffs"].tolist()) if fn == "diffs" else row.get(fn, ""))
+                              for fn in fieldnames})
+    return out_rows
+
+
 def main_nested(persist_dir, prod_root, summary_dir):
     print("=" * 70)
     print("NESTED LAYOUT completion check (reusing check_nested_production.py)")
@@ -1300,6 +1406,10 @@ def main_nested(persist_dir, prod_root, summary_dir):
     tex_paths = write_tables_nested(means_rows, summary_dir)
     for p in tex_paths:
         print(f"Wrote {p}")
+
+    pooled_rows = write_pooled_tests_csv(rows, summary_dir / "pooled_tests.csv")
+    print(f"Wrote {summary_dir / 'pooled_tests.csv'} ({len(pooled_rows)} rows) -- "
+          "EXPLORATORY/post hoc, see module docstring of write_pooled_tests_csv().")
 
 
 def main():
