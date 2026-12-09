@@ -90,7 +90,7 @@ def _run(fixture_dirs, out_dir, extra_args):
 
 def test_tuning_mode_reads_tuning_and_val_never_test(fixture_dirs, load_recorder, tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run1"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run1"
     _run(fixture_dirs, out_dir, ["--split-mode", "tuning", "--f", "1"])
 
     assert "train_tuning_idx_f1.npy" in load_recorder
@@ -121,7 +121,7 @@ def test_final_mode_never_reads_test_without_eval_test(fixture_dirs, load_record
 
 def test_tuning_mode_refuses_eval_test(fixture_dirs, tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_refused"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run_refused"
     with pytest.raises(SystemExit):
         _run(fixture_dirs, out_dir, ["--split-mode", "tuning", "--f", "1", "--eval-test"])
     assert not out_dir.exists()

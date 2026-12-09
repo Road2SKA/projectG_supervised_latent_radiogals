@@ -66,8 +66,9 @@ Part 2 — properties NOT set by annotators (all groups, including H):
 Part 3 — visual check: thumbnail grid of every B/C/G/H source (A/D: random
     49), same colormap/preprocessing as label_combination_examples.pdf.
 
-Nothing in the repo is modified; new outputs go to results/label_groups/
-(results/label_cooccurrence/ from the earlier script is untouched).
+Nothing in the repo is modified; new outputs go to
+outputs/dataset_analysis/label_groups/ (outputs/dataset_analysis/label_cooccurrence/
+from the earlier script is untouched).
 
 Usage:
     source .venv/bin/activate
@@ -114,12 +115,19 @@ IMAGES_PATH = REPO_ROOT / "data" / "preprocessed" / "lotss" / "images_filtered.n
 CATALOGUE_PATH = (REPO_ROOT / "data" / "metadata" /
                    "lotss_classifications_horton_et_al_2025_filtered.csv")
 
-# BYOL reference checkpoint for w_sup=0 (no label supervision in training).
-# Matches CONFIG["data_seed"]/["training_seed"] in notebooks/classification.ipynb
-# and SW0_RUN_BASE in scripts/cross_label_transfer_analysis.py.
-BYOL_RUN_NAME = "pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1"
-BYOL_DATA_SEED = 2
-BYOL_TRAINING_SEED = 2
+# BYOL reference checkpoint for w_sup=0 (no label supervision in training) --
+# defaults, overridable via --byol-run-name/--byol-data-seed/--byol-training-seed
+# (2026-12-09: moved from hardcoded constants to CLI args so this script can be
+# pointed at a different backbone without editing source). Default matches the
+# nested-CV seed-2 pipeline's fold-1 production backbone -- fold 1 because
+# outputs/final_byol/byol_runs/<this name>/ only has cross_val_1/2/4 (the 3
+# outer folds whose own v1-selection picked this exact config; folds 0/3
+# picked pd128_qext_v1_wd1e-3_lrstep instead) -- see claude/handover-nested-cv.md.
+# Each fold's embeddings are read from data/byol_preciseBN/ (precise-BN
+# recalibrated), not data/byol/ -- see handover stage 11/12.
+DEFAULT_BYOL_RUN_NAME = "pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1"
+DEFAULT_BYOL_DATA_SEED = 2
+DEFAULT_BYOL_TRAINING_SEED = 2
 BYOL_N_FOLDS = 5
 
 
@@ -357,9 +365,14 @@ def main():
     parser.add_argument("--labels-path", default=str(LABELS_PATH))
     parser.add_argument("--images-path", default=str(IMAGES_PATH))
     parser.add_argument("--catalogue-path", default=str(CATALOGUE_PATH))
-    parser.add_argument("--out-dir", default=str(REPO_ROOT / "results" / "label_groups"))
+    parser.add_argument("--out-dir", default=str(REPO_ROOT / "outputs" / "dataset_analysis" / "label_groups"))
     parser.add_argument("--n-perm", type=int, default=10000,
                         help="Permutation count for the latent-space tests (default 10000).")
+    parser.add_argument("--byol-run-name", default=DEFAULT_BYOL_RUN_NAME,
+                        help="outputs/final_byol/byol_runs/<this>/ -- the BYOL backbone used "
+                             f"for the Step-5 latent-space check (default: {DEFAULT_BYOL_RUN_NAME}).")
+    parser.add_argument("--byol-data-seed", type=int, default=DEFAULT_BYOL_DATA_SEED)
+    parser.add_argument("--byol-training-seed", type=int, default=DEFAULT_BYOL_TRAINING_SEED)
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -628,15 +641,19 @@ def main():
     print(f"Saved → {prop_fig_path}")
 
     # ── Step 5: BYOL latent space at w_sup=0 ──────────────────────────────────
-    byol_run_dir = (REPO_ROOT / "outputs" / "byol_runs" / BYOL_RUN_NAME /
-                     f"data_seed_{BYOL_DATA_SEED}" / f"training_seed_{BYOL_TRAINING_SEED}")
+    byol_run_dir = (REPO_ROOT / "outputs" / "final_byol" / "byol_runs" / args.byol_run_name /
+                     f"data_seed_{args.byol_data_seed}" / f"training_seed_{args.byol_training_seed}")
     full_proj = None
     covered = np.zeros(len(labels), dtype=bool)
     for k in range(BYOL_N_FOLDS):
-        proj_path = byol_run_dir / f"cross_val_{k}" / "data" / "byol" / "test_projections.npy"
-        idx_path = (REPO_ROOT / "outputs" / "data_splits" / str(BYOL_DATA_SEED) /
+        proj_path = byol_run_dir / f"cross_val_{k}" / "data" / "byol_preciseBN" / "test_projections.npy"
+        idx_path = (REPO_ROOT / "outputs" / "data_splits" / str(args.byol_data_seed) /
                     f"cross_val_{k}" / "test_idx.npy")
         if not proj_path.exists() or not idx_path.exists():
+            # Expected for 2 of the 5 folds at the default backbone (folds 0/3
+            # picked a different v1-selected config, pd128_qext_v1_wd1e-3_lrstep,
+            # so this exact run_name has no cross_val_0/cross_val_3 at all) --
+            # the analysis below proceeds on partial (~3/5 fold) coverage.
             print(f"WARNING: fold {k} projections/test_idx missing — skipping that fold "
                   "in the latent-space analysis.")
             continue

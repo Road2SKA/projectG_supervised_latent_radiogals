@@ -18,7 +18,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "jobs" / "byol_hyperparameter_tuning" / "sbatch_train_final_backbones_nested_seed2_v1.sh"
-SCORING_DIR = REPO_ROOT / "outputs" / "hyperparameter_tuning_nested_seed2" / "scoring"
 N_TASKS = 65
 
 

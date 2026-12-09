@@ -81,7 +81,7 @@ vic_i=$(( (i % 8) / 4 ))
 wd_i=$(( (i % 4) / 2 ))
 lr_i=$(( i % 2 ))
 
-SWEEP_ROOT="outputs/hyperparameter_tuning_nested_seed2"
+SWEEP_ROOT="outputs/grid_byol"
 RUNS_ROOT="${SWEEP_ROOT}/byol_runs"
 
 RUN_NAME="${PD_TAGS[$pd_i]}_${AUG_TAGS[$aug_i]}_${VIC_TAGS[$vic_i]}_${WD_TAGS[$wd_i]}_${LR_TAGS[$lr_i]}"

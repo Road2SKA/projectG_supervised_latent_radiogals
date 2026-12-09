@@ -53,7 +53,7 @@ if [ "${RUN_NAME}" = "pd128_qext_v1_wd1e-3_lrconst" ]; then
     exit 0
 fi
 
-RUNS_ROOT="outputs/hyperparameter_tuning_nested_seed2/byol_runs"
+RUNS_ROOT="outputs/grid_byol/byol_runs"
 RUN_DIR=$(ls -dt "${RUNS_ROOT}/${RUN_NAME}_"* 2>/dev/null | head -1)
 if [ -z "${RUN_DIR}" ]; then
     echo "ERROR: could not find run dir matching ${RUNS_ROOT}/${RUN_NAME}_*"

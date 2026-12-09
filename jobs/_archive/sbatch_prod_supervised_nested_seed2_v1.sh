@@ -59,7 +59,8 @@ mkdir -p outputs/logs
 DRY_RUN="${DRY_RUN:-0}"
 FOLD="${SLURM_ARRAY_TASK_ID}"
 
-GRIDS_DIR="${PERSIST_DIR}/outputs/grids_nested_seed2"
+GRIDS_DIR="${PERSIST_DIR}/outputs/grid_classifiers"
+SELECTION_DIR="${GRIDS_DIR}/selection"
 SUP_GRID_DIR="${GRIDS_DIR}/supervised"
 PROD_DIR="${PERSIST_DIR}/outputs/production_nested_seed2"
 SPLITS_DIR="${PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
@@ -70,7 +71,7 @@ mkdir -p "${PROD_DIR}"
 # ── this fold's selected Supervised config -> its own config.json ─────────
 SUP_CONFIG_VARS=$(python3 -c "
 import json
-with open('${GRIDS_DIR}/selection_Supervised_fold${FOLD}.json') as fh:
+with open('${SELECTION_DIR}/selection_Supervised_fold${FOLD}.json') as fh:
     name = json.load(fh)['selected_config']
 with open('${SUP_GRID_DIR}/' + name + '/fold_${FOLD}/config.json') as fh:
     cfg = json.load(fh)

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts" / "_archive"))
 import list_preciseBN_backbones as lpb  # noqa: E402
 
 
@@ -40,9 +40,9 @@ def _write_group_config(path, aug, input_):
 
 @pytest.fixture
 def persist_dir(tmp_path):
-    grids_dir = tmp_path / "outputs" / "grids_nested_seed2"
+    grids_dir = tmp_path / "outputs" / "grid_classifiers"
     heads_grid_dir = grids_dir / "heads_v1"
-    scoring_dir = tmp_path / "outputs" / "hyperparameter_tuning_nested_seed2" / "scoring"
+    scoring_dir = tmp_path / "outputs" / "grid_byol" / "scoring"
 
     for fold in (0, 1):
         _write_selection(scoring_dir / f"selection_v1_fold{fold}.json", "cfgA" if fold == 0 else "cfgB")
@@ -55,7 +55,7 @@ def persist_dir(tmp_path):
     # Neither "cfgA" nor "cfgB" is the production run name -> both resolve
     # via the sweep-tree glob.
     for cfg, fold in (("cfgA", 0), ("cfgB", 1)):
-        sweep_dir = (tmp_path / "outputs" / "hyperparameter_tuning_nested_seed2" / "byol_runs" /
+        sweep_dir = (tmp_path / "outputs" / "grid_byol" / "byol_runs" /
                      f"{cfg}_20261201_0000")
         sweep_dir.mkdir(parents=True)
         (sweep_dir / f"cross_val_{fold}").mkdir()
@@ -79,7 +79,7 @@ def test_sw0_cell_never_needs_aug_when_no_group_selects_it(persist_dir):
 
 
 def test_aug_needed_cell_is_detected(persist_dir):
-    grids_dir = persist_dir / "outputs" / "grids_nested_seed2"
+    grids_dir = persist_dir / "outputs" / "grid_classifiers"
     # fold 0's GA_projection now selects quart_ext_nonoise.
     name = "sel_GA_projection_fold0"
     _write_group_config(grids_dir / "heads_v1" / name / "fold_0" / "config.json",
@@ -103,13 +103,13 @@ def test_tuningview_always_needs_aug(persist_dir):
 def test_tuningview_resolves_sweep_dir_via_glob(persist_dir):
     backbones = lpb.list_backbones(persist_dir)
     by_key = {b[0]: b for b in backbones}
-    expected = persist_dir / "outputs" / "hyperparameter_tuning_nested_seed2" / "byol_runs" / "cfgA_20261201_0000"
+    expected = persist_dir / "outputs" / "grid_byol" / "byol_runs" / "cfgA_20261201_0000"
     assert by_key["tuningview_fold0"][1] == expected
 
 
 def test_tuningview_resolves_production_dir_for_prod_run_name(tmp_path, monkeypatch):
     monkeypatch.setattr(lpb, "CONFIGS_BY_FOLD", {0: "pd128_qext_v1_wd1e-3_lrconst"})
-    scoring_dir = tmp_path / "outputs" / "hyperparameter_tuning_nested_seed2" / "scoring"
+    scoring_dir = tmp_path / "outputs" / "grid_byol" / "scoring"
     _write_selection(scoring_dir / "selection_v1_fold0.json", "pd128_qext_v1_wd1e-3_lrconst")
 
     run_dir = lpb._tuning_view_run_dir(tmp_path, 0)
@@ -120,7 +120,7 @@ def test_tuningview_resolves_production_dir_for_prod_run_name(tmp_path, monkeypa
 
 def test_tuningview_raises_clearly_if_sweep_dir_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(lpb, "CONFIGS_BY_FOLD", {0: "cfgZ"})
-    scoring_dir = tmp_path / "outputs" / "hyperparameter_tuning_nested_seed2" / "scoring"
+    scoring_dir = tmp_path / "outputs" / "grid_byol" / "scoring"
     _write_selection(scoring_dir / "selection_v1_fold0.json", "cfgZ")
 
     with pytest.raises(FileNotFoundError):
@@ -129,7 +129,7 @@ def test_tuningview_raises_clearly_if_sweep_dir_missing(tmp_path, monkeypatch):
 
 def test_cli_index_prints_single_row(persist_dir, capsys):
     import subprocess
-    script = Path(__file__).resolve().parent.parent / "scripts" / "list_preciseBN_backbones.py"
+    script = Path(__file__).resolve().parent.parent / "scripts" / "_archive" / "list_preciseBN_backbones.py"
     # The CLI runs in a fresh process, so it can't see the monkeypatched
     # (shrunk) constants -- this just checks --index selects one row
     # against the REAL 95-entry grid, on the real repo-relative paths
@@ -190,7 +190,7 @@ def test_cli_indices_independent_and_dependent_partition_the_real_95(tmp_path, m
         pytest.skip("pre-pbn grids_nested_seed2/selection_<group>_fold<i>.json archived in the "
                     "2026-12-08 outputs/ reorg (heads_v1/ itself may still transiently exist, "
                     "empty, as a side effect of other DRY_RUN tests' unconditional mkdir -p)")
-    script = Path(__file__).resolve().parent.parent / "scripts" / "list_preciseBN_backbones.py"
+    script = Path(__file__).resolve().parent.parent / "scripts" / "_archive" / "list_preciseBN_backbones.py"
 
     indep = subprocess.run([sys.executable, str(script), "--indices", "independent"],
                             capture_output=True, text=True, timeout=30)

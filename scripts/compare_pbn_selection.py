@@ -1,6 +1,6 @@
 """
 compare_pbn_selection.py — diffs the per-(group, fold) model selections made
-before (outputs/grids_nested_seed2/) and after (outputs/grid_classifiers/selection/)
+before (outputs/grid_classifiers/, pre-pbn) and after (outputs/grid_classifiers/selection/)
 precise-BN recalibration of the tuning-view backbones (see
 scripts/select_nested_seed2.py, jobs/byol_hyperparameter_tuning/
 sbatch_select_pbn_nested_seed2.sh). Pure JSON comparison -- reads
@@ -12,9 +12,19 @@ A (group, fold) with a selection file on only one side is reported as
 that cell) rather than silently skipped, since that's a materially different
 situation from "ran both, same answer".
 
+Already run for real (2026-12-08, see claude/handover-nested-cv.md stage
+15: 41/50 selections changed) -- the --old-dir side's data (the flat,
+pre-pbn selection_<group>_fold<i>.json files once directly under
+grids_nested_seed2/) was archived into
+outputs/_archive/grid_classifiers_pre_pbn/non_pbn_selection_tables.tar
+shortly after, so this comparison cannot be meaningfully re-run against
+the live tree any more -- --old-dir's default below is kept pointing at
+the canonical (now-empty-of-those-files) top-level name for consistency,
+not because re-running this is expected to work.
+
 Usage:
     python scripts/compare_pbn_selection.py \\
-        --old-dir outputs/grids_nested_seed2 \\
+        --old-dir outputs/grid_classifiers \\
         --new-dir outputs/grid_classifiers/selection \\
         --out-csv outputs/logs/nested_v1/select_pbn/pbn_selection_diff.csv
 """
@@ -78,7 +88,7 @@ def compare(old_dir, new_dir, groups, folds):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--old-dir", type=Path, default=Path("outputs/grids_nested_seed2"))
+    ap.add_argument("--old-dir", type=Path, default=Path("outputs/grid_classifiers"))
     ap.add_argument("--new-dir", type=Path, default=Path("outputs/grid_classifiers/selection"))
     ap.add_argument("--groups", nargs="+", default=DEFAULT_GROUPS)
     ap.add_argument("--folds", type=int, nargs="+", default=DEFAULT_FOLDS)

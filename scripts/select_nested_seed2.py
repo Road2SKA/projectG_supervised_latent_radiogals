@@ -74,7 +74,7 @@ are NEVER read anywhere in this script -- model selection must never see
 the held-out test fold. See tests/test_select_nested_seed2_no_test_access.py
 (an AST check, not just a runtime check).
 
-Outputs, under --out-dir (default outputs/grids_nested_seed2/):
+Outputs, under --out-dir (default outputs/grid_classifiers/selection/):
   selection_<group>_fold<i>.json   one per (group, fold) that was scorable:
                                     best_f1, tied_configs, selected_config,
                                     tie_break_rule, n_configs_available
@@ -357,12 +357,16 @@ def parse_args():
     ap.add_argument("--supervised-grid-dir", type=Path,
                      default=Path("outputs/grid_classifiers/supervised"))
     ap.add_argument("--heads-grid-dir", type=Path,
-                     default=Path("outputs/grids_nested_seed2/heads_v1"),
-                     help="VICReg-ON-restricted heads grid (jobs/sbatch_grid_heads_nested_seed2_v1.sh)")
+                     default=Path("outputs/grid_classifiers/heads"),
+                     help="precise-BN heads grid (jobs/sbatch_grid_heads_nested_seed2_v1_pbn.sh); "
+                          "the pre-pbn grids_nested_seed2/heads_v1 this used to default to is "
+                          "archived (outputs/_archive/grid_classifiers_pre_pbn/heads_v1.tar)")
     ap.add_argument("--knn-rf-grid-dir", type=Path,
-                     default=Path("outputs/grids_nested_seed2/knn_rf_v1"),
-                     help="Appendix-only KNN/RF grid (jobs/sbatch_grid_knn_rf_nested_seed2_v1.sh)")
-    ap.add_argument("--out-dir", type=Path, default=Path("outputs/grids_nested_seed2"))
+                     default=Path("outputs/grid_classifiers/knn_rf"),
+                     help="precise-BN appendix KNN/RF grid (jobs/sbatch_grid_knn_rf_nested_seed2_v1_pbn.sh); "
+                          "the pre-pbn grids_nested_seed2/knn_rf_v1 this used to default to is "
+                          "archived (outputs/_archive/grid_classifiers_pre_pbn/knn_rf_v1.tar)")
+    ap.add_argument("--out-dir", type=Path, default=Path("outputs/grid_classifiers/selection"))
     ap.add_argument("--folds", type=int, nargs="+", default=FOLDS)
     ap.add_argument("--groups", nargs="+", default=GROUP_ORDER, choices=GROUP_ORDER)
     return ap.parse_args()

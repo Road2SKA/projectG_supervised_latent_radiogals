@@ -41,8 +41,8 @@ Analysis
    "morphology" tier alone, and for all 15 morphology+environment columns,
    since the task wording is ambiguous between the two).
 
-Outputs (written to results/label_cooccurrence/, nothing in the repo is
-modified):
+Outputs (written to outputs/dataset_analysis/label_cooccurrence/, nothing
+in the repo is modified):
     label_cooccurrence_fractions_tests.csv  - one row per label: counts,
         fractions, Wilson CIs for A-F, and odds ratio / p / p_holm for
         B-vs-D, B-vs-E, B-vs-F.
@@ -216,7 +216,7 @@ def main():
                     "morphological subgroup or inconsistently-labelled hybrids.")
     parser.add_argument("--labels-path", default=str(LABELS_PATH),
                         help="Path to labels_filtered.npy (default: repo's paper sample).")
-    parser.add_argument("--out-dir", default=str(REPO_ROOT / "results" / "label_cooccurrence"),
+    parser.add_argument("--out-dir", default=str(REPO_ROOT / "outputs" / "dataset_analysis" / "label_cooccurrence"),
                         help="Output directory (created if missing).")
     args = parser.parse_args()
 

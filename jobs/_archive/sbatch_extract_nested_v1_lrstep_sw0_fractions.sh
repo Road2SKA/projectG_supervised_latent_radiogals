@@ -49,7 +49,7 @@ source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"
 
-SWEEP_RUNS_ROOT="outputs/hyperparameter_tuning_nested_seed2/byol_runs"
+SWEEP_RUNS_ROOT="outputs/grid_byol/byol_runs"
 BYOL_RUNS_BASE="outputs/byol_runs"
 SPLITS_ROOT="outputs/data_splits/2"
 BACKBONE_CONFIG="pd128_qext_v1_wd1e-3_lrstep"

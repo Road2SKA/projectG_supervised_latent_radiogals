@@ -66,7 +66,7 @@ def _run(data_dir, run_dir, splits_dir, out_dir, byol_subdir_name):
 def test_default_byol_subdir_name_is_byol(tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
     data_dir, run_dir, splits_dir = _build_fixture(tmp_path, "byol")
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_default"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run_default"
     _run(data_dir, run_dir, splits_dir, out_dir, "byol")
     assert json.loads((out_dir / "val_metrics.json").read_text())
     config = json.loads((out_dir / "config.json").read_text())
@@ -76,7 +76,7 @@ def test_default_byol_subdir_name_is_byol(tmp_path, monkeypatch):
 def test_override_reads_only_the_override_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
     data_dir, run_dir, splits_dir = _build_fixture(tmp_path, "byol_preciseBN")
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_alt"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run_alt"
     _run(data_dir, run_dir, splits_dir, out_dir, "byol_preciseBN")
     assert json.loads((out_dir / "val_metrics.json").read_text())
     config = json.loads((out_dir / "config.json").read_text())
@@ -86,7 +86,7 @@ def test_override_reads_only_the_override_dir(tmp_path, monkeypatch):
 def test_minimal_outputs_skips_val_probs_keeps_metrics(tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
     data_dir, run_dir, splits_dir = _build_fixture(tmp_path, "byol")
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_minimal"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run_minimal"
     argv = [
         "train_knn_rf.py",
         "--run-dir", str(run_dir), "--byol-subdir-name", "byol",
@@ -110,6 +110,6 @@ def test_minimal_outputs_skips_val_probs_keeps_metrics(tmp_path, monkeypatch):
 def test_without_minimal_outputs_still_writes_val_probs(tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
     data_dir, run_dir, splits_dir = _build_fixture(tmp_path, "byol")
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_full"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run_full"
     _run(data_dir, run_dir, splits_dir, out_dir, "byol")
     assert (out_dir / "val_probs.npy").exists()

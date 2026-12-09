@@ -72,7 +72,7 @@ F_CHOICES = [0.05, 0.1, 0.25, 0.5, 1]  # matches make_val_split_cv.py's F_CHOICE
 ALLOWED_OUTPUT_SUBDIRS = [
     "grids_seed1", "grids_seed1_test", "grids_seed1_regression", "grids_seed1_v2",
     "production_seed2", "production_seed2_v2",
-    "grids_nested_seed2", "production_nested_seed2", "final_classifiers", "grid_classifiers",
+    "production_nested_seed2", "final_classifiers", "grid_classifiers",
 ]
 # Placeholder values for config.json keys build_row_v2() reads unconditionally
 # (not real hyperparameters for KNN/RF) -- see module docstring.

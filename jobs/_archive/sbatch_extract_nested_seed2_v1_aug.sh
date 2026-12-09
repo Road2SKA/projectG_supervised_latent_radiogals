@@ -18,7 +18,7 @@
 # (run-dir, fold) whenever --aug != off, and jobs/sbatch_extract_seed2_aug.sh
 # only ever extracted those for the production tree
 # (outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/...) -- it never
-# touched outputs/hyperparameter_tuning_nested_seed2/byol_runs/ (the other
+# touched outputs/grid_byol/byol_runs/ (the other
 # 31-config nested sweep tree), where the heads grid's own per-fold
 # selection_v1_fold<i>.json can ALSO point. Folds 0/3 currently select
 # pd128_qext_v1_wd1e-3_lrstep from that sweep tree, which has never had this
@@ -57,7 +57,7 @@ DRY_RUN="${DRY_RUN:-0}"
 FOLD="${SLURM_ARRAY_TASK_ID}"
 
 SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
-SWEEP_RUNS_ROOT="${PERSIST_DIR}/outputs/hyperparameter_tuning_nested_seed2/byol_runs"
+SWEEP_RUNS_ROOT="${PERSIST_DIR}/outputs/grid_byol/byol_runs"
 SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
 PROD_BACKBONE_DIR="${PERSIST_DIR}/outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2"
 PROD_RUN_NAME="pd128_qext_v1_wd1e-3_lrconst"

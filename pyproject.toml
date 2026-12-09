@@ -23,3 +23,9 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+# tests/_archive/ holds retired tests for scripts/jobs that themselves
+# moved to scripts/_archive/ or jobs/_archive/ -- kept on disk for
+# reference, never collected (see claude/handover-nested-cv.md).
+norecursedirs = ["tests/_archive", "jobs/_archive", "scripts/_archive", ".venv", "build"]

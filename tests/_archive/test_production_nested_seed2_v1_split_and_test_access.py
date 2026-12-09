@@ -1,8 +1,16 @@
-"""Checks the two nested-CV seed-2 PRODUCTION (final) job scripts
-(jobs/sbatch_prod_heads_nested_seed2_v1.sh, jobs/sbatch_prod_supervised_nested_seed2_v1.sh)
-and the two scripts they invoke (scripts/train_head.py,
-scripts/train_supervised.py) for two invariants a production run must
-never violate:
+"""RETIRED (2026-12-09) -- moved to tests/_archive/ because both subject
+job scripts (jobs/_archive/sbatch_prod_heads_nested_seed2_v1.sh,
+jobs/_archive/sbatch_prod_supervised_nested_seed2_v1.sh) were themselves
+archived as superseded/vestigial (see claude/handover-nested-cv.md). The
+two TRAIN_HEAD/TRAIN_SUPERVISED AST checks this file used to also carry
+(still live -- they check scripts/train_head.py / scripts/train_supervised.py
+directly, independent of either job script) were split out into
+tests/test_training_scripts_eval_test_guard.py, which stays in tests/ and
+keeps running. Excluded from collection (tests/_archive/ is in
+collect_ignore / testpaths) -- kept on disk for reference only.
+
+Original purpose: checks the two nested-CV seed-2 PRODUCTION (final) job
+scripts for two invariants a production run must never violate:
 
 1. No production run ever reads a TUNING split file (train_tuning_idx_f{f}/
    earlystop_tuning_idx_f{f}) -- those were only ever for hyperparameter
@@ -13,18 +21,9 @@ never violate:
 
 2. Every production run reads test_idx.npy (and its embedding-row
    counterparts, test_index.npy/test_encodings.npy/test_projections.npy)
-   ONLY via --eval-test -- i.e. (a) both job scripts always pass
-   --eval-test to every python invocation, and (b) train_head.py /
-   train_supervised.py themselves never load anything matching those names
-   except inside their own `if args.eval_test:` guarded code.
-
-(2b) is an AST check on the TRAINING scripts, not just the job scripts --
-a job script could pass --eval-test correctly while the underlying script
-had some OTHER, unguarded code path that touches test data; this closes
-that gap too. Mirrors tests/test_score_nested_seed2_no_test_idx.py's
-load-call-site scoping technique.
+   ONLY via --eval-test -- i.e. both job scripts always pass --eval-test
+   to every python invocation.
 """
-import ast
 import os
 import re
 import subprocess
@@ -34,12 +33,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HEADS_JOB = REPO_ROOT / "jobs" / "_archive" / "sbatch_prod_heads_nested_seed2_v1.sh"
-SUPERVISED_JOB = REPO_ROOT / "jobs" / "sbatch_prod_supervised_nested_seed2_v1.sh"
-TRAIN_HEAD = REPO_ROOT / "scripts" / "train_head.py"
-TRAIN_SUPERVISED = REPO_ROOT / "scripts" / "train_supervised.py"
-
-FORBIDDEN_TEST_SUBSTRINGS = ("test_idx", "test_index", "test_encodings", "test_projections")
-LOAD_FUNC_NAMES = {"load", "open", "loadtxt", "genfromtxt", "fromfile"}
+SUPERVISED_JOB = REPO_ROOT / "jobs" / "_archive" / "sbatch_prod_supervised_nested_seed2_v1.sh"
 
 JOB_SCRIPTS = [HEADS_JOB, SUPERVISED_JOB]
 
@@ -142,56 +136,5 @@ def test_dry_run_emitted_commands_use_final_split_mode_and_eval_test(script, fol
             assert not pattern.search(cmd), f"forbidden tuning pattern {pattern.pattern!r} in: {cmd}"
 
 
-def _load_call_sites(tree):
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            name = func.attr if isinstance(func, ast.Attribute) else (
-                func.id if isinstance(func, ast.Name) else None)
-            if name in LOAD_FUNC_NAMES:
-                yield node
-
-
-def _first_eval_test_guard_line(tree):
-    """Line number of the first `if args.eval_test:` (there are exactly two
-    in each script; everything test-related happens at or after the
-    first)."""
-    lines = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.If):
-            test = node.test
-            if isinstance(test, ast.Attribute) and test.attr == "eval_test":
-                lines.append(node.lineno)
-    assert lines, "no `if args.eval_test:` guard found at all"
-    return min(lines)
-
-
-@pytest.mark.parametrize("script", [TRAIN_HEAD, TRAIN_SUPERVISED], ids=lambda p: p.name)
-def test_training_script_only_loads_test_files_after_eval_test_guard(script):
-    tree = ast.parse(script.read_text())
-    guard_line = _first_eval_test_guard_line(tree)
-
-    for call in _load_call_sites(tree):
-        for sub in ast.walk(call):
-            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                offending = [bad for bad in FORBIDDEN_TEST_SUBSTRINGS if bad in sub.value]
-                if offending:
-                    assert call.lineno >= guard_line, (
-                        f"{script.name}: load call at line {call.lineno} references "
-                        f"forbidden test name(s) {offending} via {sub.value!r}, but "
-                        f"sits BEFORE the first `if args.eval_test:` guard (line {guard_line})"
-                    )
-
-
-@pytest.mark.parametrize("script", [TRAIN_HEAD, TRAIN_SUPERVISED], ids=lambda p: p.name)
-def test_training_script_eval_test_guard_exists_exactly_twice(script):
-    """Sanity check on the assumption test_training_script_only_loads_test_files_
-    after_eval_test_guard relies on -- if this count ever changes, that
-    test's "first guard line" logic should be re-examined by hand."""
-    tree = ast.parse(script.read_text())
-    count = sum(
-        1 for node in ast.walk(tree)
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Attribute)
-        and node.test.attr == "eval_test"
-    )
-    assert count == 2
+# TRAIN_HEAD/TRAIN_SUPERVISED AST checks moved to
+# tests/test_training_scripts_eval_test_guard.py (see module docstring).

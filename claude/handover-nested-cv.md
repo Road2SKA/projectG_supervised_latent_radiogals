@@ -887,6 +887,357 @@ c. Main results, read directly from outputs/final_classifiers/summary/
        highest) -- a consistent, mild difficulty-of-split effect, not an
        outlier/broken fold.
 
+17. Paired-stats refinement in summarise_production_seed2.py's nested path
+    (2026-12-09)
+--------------------------------------------------------------------------
+Two rounds, same session. Round 1 (later partly reverted -- see round 2):
+added a f-specific Nadeau-Bengio n_train/n_test (_mean_n_train_test_final()
+read train_final_idx_f{f}.npy per comparison instead of the v2 path's
+fixed full-pool train_idx.npy) plus a Holm (1979) correction
+(suplat.eval.paired_stats.holm_correction(), new) applied per family
+across EVERY row (all metrics, all sw) in each of
+write_paired_csv_nested()'s two loops and write_input_comparison_csv_nested()'s
+paired rows.
+
+Round 2 (user review caught two real mistakes in round 1):
+  a. The f-specific n_train was WRONG, not an improvement: the NB
+     correction term 1/k + n_test/n_train models fold-to-fold TRAINING-SET
+     OVERLAP from the fixed outer k-way partition, which doesn't change
+     when a label fraction subsamples within a fold -- it's a constant
+     1/(k-1) for a plain k-fold split, not something to re-derive per f.
+     _mean_n_train_test_final() REVERTED to the constant (k-1, 1) =
+     (4.0, 1.0) for k=5, i.e. correction = 1/5 + 1/4 = 0.45, for every
+     comparison regardless of f. (No longer needs persist_dir/f
+     arguments -- call sites updated.)
+  b. Holm pools were wrong-sized (858/1152 rows instead of the expected
+     tasks x groups x f formula) because they pooled ALL 6 metrics
+     (Macro F1 + 5 per-class F1) AND, for heads_vs_supervised, every sw
+     value (not just sw=0) together. Fixed: each row now also carries
+     "sw"/"f" fields (not just parsed from the comparison string) so the
+     Holm pool can filter precisely -- heads_vs_supervised restricted to
+     metric=="Macro F1" AND sw==0.0 (52 rows); sw_vs_sw0 restricted to
+     metric=="Macro F1" only, already sw>0-only by construction (158
+     rows); encoder_vs_projection (input_comparison.csv) restricted to
+     sw==0.0 AND f==1.0 (14 rows, correcting an earlier casual count of
+     13). Rows outside a family's pool are NOT deleted (paired.csv/
+     input_comparison.csv keep every row, including per-class-F1 and
+     sw>0-vs-Supervised) -- they just get no p_holm (blank/NaN), with
+     "family" still recorded for traceability.
+Also added (round 1, survived unchanged): a CI-brackets-mean-diff
+property test (paired_comparison()'s ci_lo/ci_hi is mean_diff +/-
+t_crit*se, t_crit>0 by construction, so this can never fail for
+computable se -- verified 0 violations across the real paired.csv (2010
+rows) and input_comparison.csv (105 rows) regardless).
+Tests: tests/test_paired_stats.py (new, 16 tests: NB-correction hand-
+computation, n_train sensitivity, CI-brackets-mean property, 8 holm_correction
+tests) + 3 new/revised tests in tests/test_summarise_production_seed2_nested.py
+(Holm-pool-matches-manual-holm_correction, n_train-is-constant-not-f-
+specific, Holm restriction is real not vacuous). Full suite: 386 passed,
+50 skipped (same 2 pre-existing unrelated failures) after round 2.
+Re-ran the real script (`PERSIST_DIR=... python scripts/summarise_production_seed2.py
+--prod-dir production_nested_seed2_pbn --layout nested`, CPU-only, no job
+submitted) after each round to regenerate paired.csv/input_comparison.csv
+for real and report the corrected tables to the user.
+
+18. outputs/ cleanup: symlink removal + v2 retirement (2026-12-09)
+------------------------------------------------------------------
+Done as an explicit DRY_RUN-first exercise (user asked for a report
+before any deletion); see outputs/README.md for the user-facing summary
+-- this section is the narrative/decision log.
+
+a. Repointed every live (non-comment, non-`_archive/`) reference to the
+   5 backward-compat symlinks the 2026-12-08 reorg left behind
+   (`hyperparameter_tuning_nested_seed2`, `grids_nested_seed2`,
+   `grids_nested_seed2_pbn`, `byol_runs_nested_v1`,
+   `production_nested_seed2_pbn`) across scripts/jobs/tests, THEN removed
+   the symlinks. Found and fixed two real pre-existing bugs along the
+   way (both predate this session, from the 2026-12-08 reorg itself):
+     - jobs/sbatch_prod_supervised_nested_seed2_v1.sh's selection-file
+       lookup was one directory level too shallow
+       (grid_classifiers/selection_Supervised_fold<i>.json instead of
+       grid_classifiers/selection/selection_Supervised_fold<i>.json) --
+       fixed, then the whole script was archived anyway (see (b)).
+     - train_head.py/train_knn_rf.py/train_supervised.py's
+       ALLOWED_OUTPUT_SUBDIRS still listed "grids_nested_seed2" after
+       "grid_classifiers" (its replacement) was already present --
+       removed the stale entry, repointed 3 tests' fixture dir names.
+   `tests/test_nested_reorg_paths_resolve.py` rewritten: asserts the new
+   top-level names are real directories AND the 5 old names no longer
+   exist (previously asserted the old names resolved as symlinks).
+
+b. Archived as "dead/historical, not worth fixing further" rather than
+   repointed-and-kept-live (moved to scripts/_archive/ or jobs/_archive/,
+   flat, same convention as the non-pbn nested jobs archived in stage
+   16): scripts/list_preciseBN_backbones.py, scripts/compare_sw0_retrain_nested_seed2_v1.py,
+   jobs/sbatch_prod_supervised_nested_seed2_v1.sh (its own PROD_DIR still
+   points at the long-archived non-pbn `production_nested_seed2` tree --
+   not fixed, Supervised production is already complete via
+   reuse_supervised_pbn.py, this job is vestigial), 4 extract/hpsweep job
+   scripts whose sweep-tree data was archived in the 2026-12-08 reorg
+   (sbatch_extract_nested_seed2.sh, sbatch_extract_nested_seed2_v1_aug.sh,
+   sbatch_extract_nested_v1_lrstep_sw0_fractions.sh,
+   sbatch_hpsweep_nested_seed2.sh), sbatch_fix_nested_v1_sw0_aug_rows.sh
+   (a completed one-time fix for a now-archived tree), and two files
+   extended into this batch by direct-dependency reasoning (not
+   originally flagged, found while archiving list_preciseBN_backbones.py):
+   jobs/byol_hyperparameter_tuning/sbatch_recalibrate_bn_nested_v1.sh
+   (its SOLE purpose is indexing into list_preciseBN_backbones.py;
+   recalibration of all 95 backbones already completed) and
+   jobs/submit_pbn_chain.sh (the one-time orchestrator for the whole
+   precise-BN chain, also already fully run).
+   IMPORTANT near-miss: scripts/hyperparameter_sweep/score_nested_seed2.py
+   was ALSO flagged dead by the same reasoning (32-config sweep data
+   archived) and briefly moved to scripts/_archive/ -- then REVERTED
+   when it turned out select_v1_nested_seed2.py (still live, NOT
+   archived) does `from score_nested_seed2 import TIE_TOLERANCE,
+   REUSED_RUN_NAME, all_configs` as a same-directory sibling import.
+   score_nested_seed2.py's OWN CLI is dead (sweep data archived) but its
+   ROLE AS A PYTHON MODULE is still load-bearing -- stayed in
+   scripts/hyperparameter_sweep/. Lesson: before archiving a "dead" CLI
+   script, grep for `from <module> import` / `import <module>` elsewhere
+   in scripts/, not just for its own CLI invocations.
+
+   Tests for archived files: fixed sys.path/SCRIPT-path references in
+   tests/test_list_preciseBN_backbones.py and tests/test_nested_byol_sweep.py
+   (kept ACTIVE -- DRY_RUN/synthetic-fixture tests that still pass fine
+   against the relocated files). tests/test_production_nested_seed2_v1_split_and_test_access.py
+   was SPLIT rather than moved wholesale: its job-script-only tests moved
+   to tests/_archive/ (both subject job scripts now archived), but its
+   two scripts/train_head.py-/train_supervised.py-targeting AST checks
+   (test_training_script_only_loads_test_files_after_eval_test_guard,
+   test_training_script_eval_test_guard_exists_exactly_twice) are about
+   those LIVE scripts directly, independent of either job script --
+   split into a new tests/test_training_scripts_eval_test_guard.py that
+   stays active. tests/test_grid_heads_nested_seed2_dry_run.py and
+   tests/test_grid_heads_nested_seed2_v1_dry_run.py (the latter already
+   kept active in stage 16 after its script moved) were ALSO moved
+   wholesale to tests/_archive/ this round -- the real reason: the
+   latter's DRY_RUN invocation of its (already-archived)
+   sbatch_grid_heads_nested_seed2_v1.sh does an unconditional `mkdir -p`
+   of outputs/grids_nested_seed2/heads_v1/ even under DRY_RUN=1, which
+   kept RECREATING that top-level name as real (empty) litter every time
+   the suite ran -- directly fighting the new "old name must not exist"
+   assertion in test_nested_reorg_paths_resolve.py. Retiring (not just
+   relocating) the test that exercises that script stops the litter at
+   the source. `tests/_archive/` is excluded from pytest collection via
+   `[tool.pytest.ini_options] norecursedirs` in pyproject.toml (new
+   section -- no pytest config existed before this).
+
+c. v2 retirement, narrowed from "archive v2 + remove byol_runs" to "archive
+   only grids_seed1_v2/production_seed2_v2/notebook_v2" after the user
+   flagged that removing the byol_runs symlink would ALSO break the
+   (out-of-scope) cv5/seed1 pipelines, which are not part of v2 and were
+   not asked to be touched. Verified before archiving:
+     - grid_byol/tuningview/ is self-contained for nested's own needs
+       (outputs/README.md already documented folds 1/2/4 as COPIED from
+       outputs/byol_runs/ during the 2026-12-08 reorg) -- confirmed via
+       grep that every LIVE nested job script's "outputs/byol_runs"
+       mentions are comments describing the PRE-reorg scattered state
+       ("instead of split across outputs/byol_runs/ ... no
+       PROD_BACKBONE_DIR special case needed any more"), never a live
+       path construction. The ONE live exception:
+       notebooks/classification_nested.ipynb's own Sections 1-2 (UMAP/
+       clustering/KNN-gallery/nDCG, inherited verbatim from
+       classification_v2.ipynb) read outputs/byol_runs/ directly for a
+       single reference checkpoint -- unrelated to the nested-CV
+       production comparison in Sections 3-5, but a real reason
+       outputs/byol_runs can't be removed without also fixing those
+       sections. This is exactly why the user's "keep byol_runs
+       untouched for now" call was the right one.
+     - Grepped for non-v2 readers of grids_seed1_v2/production_seed2_v2/
+       notebook_v2: every hit outside notebooks/classification_v2.ipynb
+       was either markdown PROSE in classification_nested.ipynb
+       (describing what the original v2 cell did, for context -- that
+       notebook's one CODE-cell mention of notebook_v2 explicitly says
+       it "never writes into outputs/notebook_v2/") or an
+       ALLOWED_OUTPUT_SUBDIRS write-permission list entry in
+       train_head.py/train_knn_rf.py/train_supervised.py (not touched --
+       same harmless-stale category "production_nested_seed2" was
+       already left in). Zero real read dependencies outside v2 itself.
+   Archived alongside the 3 data dirs: scripts/backfill_checkpoints_v2.py,
+   noise_robustness_v2.py, plot_encoder_vs_projection.py (NOT the
+   `_nested` sibling), plot_forest_seed2.py (NOT the `_nested` sibling),
+   reuse_seed1_runs.py, plus 13 job scripts (every jobs/*v2*.sh,
+   sbatch_backfill_smoke_fold0.sh, sbatch_reuse_seed1_runs.sh). NOT
+   archived: scripts/summarise_grid_seed1.py (general, --grid-dir
+   parameterized, still serves plain grids_seed1/grids_seed1_test by
+   default) and scripts/summarise_production_seed2.py (general,
+   --layout-parameterized -- only its DEFAULT --layout v2 invocation,
+   never used by anything live, is now broken). No test referenced any
+   of the 18 archived files directly (checked).
+   Tar + verify (source file count == `tar -tf` count) + remove, same
+   procedure as every prior archiving round:
+     grids_seed1_v2.tar      19 files  (mostly a pre-existing internal
+                                         runs.tar from the 2026-12-06
+                                         quota-cleanup round, already
+                                         inside grids_seed1_v2/ itself)
+     production_seed2_v2.tar 3588 files
+     notebook_v2.tar         40 files
+   Full suite after everything in this stage: 352 passed, 40 skipped
+   (same 2 pre-existing unrelated failures) -- fewer than stage 17's 386/50
+   because 5 whole test files moved to tests/_archive/ (no longer
+   collected) and 1 new file (test_training_scripts_eval_test_guard.py,
+   4 tests) was added.
+
+d. Documented but NOT moved (as instructed, at the time): `outputs/notebook_nested_pbn/`
+   (classification_nested.ipynb's own figure-output dir, the nested
+   analogue of the now-retired notebook_v2/), `outputs/tables/` (a small
+   paper-tables dir written by notebooks/data_exploration.ipynb, unrelated
+   to this pipeline), and `../results/` (repo ROOT, not under outputs/ --
+   scripts/label_cooccurrence_analysis.py + scripts/label_groups_analysis.py,
+   a separate label-quality research question, unrelated to BYOL/
+   classification). See (e) below -- the user asked for two of these three
+   to actually be consolidated in a same-session follow-up.
+
+e. Follow-up (2026-12-09, same session): consolidated `../results/` +
+   `outputs/tables/` into one new outputs/dataset_analysis/ (user's
+   "fewer sibling directories per level" rule -- group dataset/latent-
+   space analyses under one folder rather than scattered top-level dirs).
+   label_cooccurrence/ and label_groups/ moved in (plain `mv`, not
+   tar+verify -- small enough, no risk calculus needed the way the big
+   v2 data dirs did), label_counts.tex moved in as a loose file (no
+   nested "tables/" subdir -- would violate the same rule for one file).
+   Both now-empty source dirs (outputs/tables/, repo-root results/)
+   removed. Repointed: scripts/label_cooccurrence_analysis.py's and
+   scripts/label_groups_analysis.py's --out-dir defaults + docstrings;
+   notebooks/data_exploration.ipynb's two `_tables_dir`/`_sib_tex_path`
+   cells (14MB file, same too-large-for-Read/NotebookEdit situation as
+   classification.ipynb -- patched via direct line-indexed
+   readlines()/writelines() on the 2 confirmed-exact lines, never
+   json.load+dump the whole file; verified json.load still parses after
+   and git diff --stat showed exactly 2 lines changed). grep confirmed
+   no other script/job/notebook referenced either old path. No tests
+   referenced any of these paths (checked before moving).
+
+   Traced results/'s own data provenance (user's explicit question):
+   NEITHER v2 nor nested. label_cooccurrence_analysis.py touches no
+   embeddings at all (pure catalogue/label-annotation analysis).
+   label_groups_analysis.py's latent-space check has its own hardcoded
+   BYOL_RUN_NAME="pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1" /
+   BYOL_DATA_SEED=2 / BYOL_TRAINING_SEED=2, reading
+   outputs/byol_runs/<that name>/data_seed_2/training_seed_2/ directly --
+   the SAME single canonical production checkpoint classification_nested.ipynb's
+   own Section 1-2 and the (now archived) classification_v2.ipynb both
+   independently read for the identical reason. It predates and is
+   independent of BOTH the v2 and nested pipelines' own downstream
+   CLASSIFIER result trees (production_seed2_v2/, final_classifiers/) --
+   those are irrelevant to this script, it only ever needed the raw BYOL
+   backbone.
+
+   Also archived this round (user's conditional "if notebook_v2 is
+   v2-only, include it in the v2 archive as planned" -- referring to the
+   NOTEBOOK FILE notebooks/classification_v2.ipynb, not the already-
+   archived outputs/notebook_v2/ output dir, which is a different thing
+   with a confusingly-similar name): notebooks/classification_v2.ipynb
+   moved to a new notebooks/_archive/ (first archive dir under
+   notebooks/). Decision: inspected its cell structure (60 cells, never
+   read the 300KB+ file whole) -- Sections 0-2 are a verbatim duplicate
+   of classification_nested.ipynb's own Sections 0-2 (literally true:
+   classification_nested.ipynb IS a copy of this file, stage 12's prep
+   work), Sections 3-8 are explicitly "(v2)"-labelled and already
+   non-functional (stage 18 archived their data). So nothing of value
+   survives only in this file. Confirmed zero real (non-comment)
+   references to the notebook FILE anywhere in scripts/jobs/src/tests
+   before moving.
+
+   Full suite after this follow-up: 352 passed, 40 skipped, unchanged
+   from stage 18's own count (nothing these moves touched was under
+   test).
+
+Note: stage 17's "PERSIST_DIR=... --prod-dir production_nested_seed2_pbn"
+CLI example predates stage 18's symlink removal -- that exact symlink
+name no longer resolves; use --prod-dir final_classifiers (or the
+now-sole canonical name) if reproducing that command.
+
+19. classification_nested.ipynb Sections 1-2 + label_groups_analysis.py
+    repointed from outputs/byol_runs to final_byol/byol_preciseBN (2026-12-09)
+-------------------------------------------------------------------------------
+Both previously read the single, non-nested production checkpoint
+directly from outputs/byol_runs/ (the notebook's Sections 1-2 --
+UMAP/clustering/KNN-gallery/nDCG visualization of "the reference
+checkpoint" -- and label_groups_analysis.py's Step-5 BYOL latent-space
+check). Neither is part of the nested-CV PRODUCTION comparison itself
+(that's Sections 3-5 / outputs/final_classifiers), but both needed a
+*specific* backbone+fold to anchor on, which outputs/byol_runs doesn't
+have an equivalent of any more (it's cv5/seed1-only now).
+
+Anchor chosen, after discovering a real ambiguity and asking the user:
+pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1, fold 1 (cross_val_1), embeddings
+from data/byol_preciseBN/ (not data/byol/). NOT fold 0: final_byol only
+keeps a fold's own v1-selected config, and fold 0 selected
+pd128_qext_v1_wd1e-3_lrstep instead (same for fold 3) -- lrconst only has
+cross_val_1/2/4 under outputs/final_byol/byol_runs/. User chose "switch
+to fold 1, keep lrconst" over "use fold 0's own lrstep config" to
+preserve the exact backbone identity the old single reference checkpoint
+and label_groups_analysis.py's BYOL_RUN_NAME both already pointed at.
+
+classification_nested.ipynb: 16 cells touched (2, 9, 12, 13, 14, 16, 17,
+20, 22, 26, 28, 29, 30, 34, 35, 37) -- every `"byol"` embeddings-subdir
+reference -> `"byol_preciseBN"`, every hardcoded `cross_val_0` -> `cross_val_1`
+(cells 9/12/16/17/22/28/29/30/34), OUTPUTS_ROOT's parent-count +1 (5
+`.parent`s, not 4 -- final_byol/ adds a nesting level outputs/byol_runs/
+never had) with RUN_GLOB_BASE/BYOL_RUNS_ROOT/_knn_run_dir gaining an
+explicit "final_byol" path segment to compensate (cell 12/28/34), CONFIG's
+checkpoint+byol_runs_dir updated (cell 2). Drive-by fix: cell 13's
+`OUTPUTS_ROOT / "tables"` -> `"dataset_analysis"` (stage 18's own
+results/+tables/ consolidation had left this one reference stale).
+
+Real bug found and fixed, not just a rename: cell 35's cross-fold nDCG
+pull had a hard `assert len(_d) == 5` per sw value (every fold must be
+present) -- correct for the OLD uniform-backbone structure, but WRONG
+now (lrconst genuinely only has 3 of 5 folds) -- would have crashed on
+first execution post-repoint. Fixed to `== 3` with an updated comment
+explaining why. Checked every OTHER cross-fold loop (cells 20/26, and
+label_groups_analysis.py's own Step-5) for the same risk: both already
+use a graceful `if not path.exists(): print WARNING; continue` pattern
+(no hard assert), so they silently (and correctly) degrade to a 3-fold
+(not 5-fold) average/coverage with no code change needed beyond the
+byol_preciseBN subdir rename -- confirmed by reading each one's loop
+body, not assumed.
+
+14MB notebook file (over Read/NotebookEdit's limit, same situation as
+classification.ipynb's own memory note) -- every edit applied via
+readlines()-index-replace-writelines() on the exact raw JSON line
+(verified via `sed`/`cat -n` immediately before each apply, OLD-content
+asserted before writing), never json.load+dump of the whole file. One
+process lesson learned the hard way: when a batch script's assertion
+fails partway through, EARLIER apply() calls in that SAME script run are
+ALSO lost (the exception fires before the final `writelines()`) -- lost
+cell 2's `BYOL_RUNS_ROOT` fix this way once, caught by a post-hoc
+comprehensive re-grep across all 16 cells (checked for any remaining
+bare outputs/byol_runs, literal cross_val_0, or bare "byol" subdir --
+this is what caught the dropped edit). Validated after every batch: JSON
+still loads, and (final pass) every touched cell's source still
+ast.parse()s as valid Python. Not executed (nbconvert), per instruction.
+
+label_groups_analysis.py: BYOL_RUN_NAME/BYOL_DATA_SEED/BYOL_TRAINING_SEED
+(module constants) -> DEFAULT_BYOL_RUN_NAME/etc. + new --byol-run-name/
+--byol-data-seed/--byol-training-seed CLI args (same default values,
+pointed at final_byol); "byol" -> "byol_preciseBN"; added a comment at
+its own existence-check WARNING explaining the now-expected 2/5-fold gap.
+scripts/cross_label_transfer_analysis.py has its own SW0_RUN_BASE
+constant using the SAME outputs/byol_runs convention (referenced in
+label_groups_analysis.py's own old comment) -- NOT touched, out of
+today's explicit scope, but the same repoint would likely apply there
+too if that script is ever revisited.
+
+grep confirmation (requirement: nothing live should read outputs/byol_runs
+after this): within the NESTED pipeline + today's two repointed files,
+confirmed clean -- every remaining `outputs/byol_runs` hit in scripts/jobs/
+tests/notebooks is either (a) a substring false-positive on a DIFFERENT,
+already-archived name (`outputs/byol_runs_nested/`), (b) prose/comments
+describing the PRE-consolidation history (several nested job scripts'
+own headers explain why they moved OFF outputs/byol_runs), or (c)
+classification_nested.ipynb's Section 7 (explicitly "not ported"/legacy,
+never executed, out of scope). outputs/byol_runs ITSELF remains very much
+alive, by design: cv5/seed1 (dozens of scripts/jobs) still read it live,
+deliberately out of scope this round (same "keep untouched" decision as
+stage 18) -- the symlink cannot be removed, only the NESTED-side
+dependency on it has been eliminated.
+
+Full suite: 352 passed, 40 skipped (same 2 pre-existing unrelated
+failures) -- unchanged, since no test exercises either touched file.
+
 Next steps (not started)
 -------------------------
 - scripts/compare_pbn_selection.py's diff (stage 15: 41/50 selections

@@ -236,7 +236,7 @@ def _evaluate(y_true, y_pred, y_prob):
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--sweep-root", type=Path, default=Path("outputs/hyperparameter_tuning_nested_seed2"))
+    ap.add_argument("--sweep-root", type=Path, default=Path("outputs/grid_byol"))
     ap.add_argument("--splits-root", type=Path, default=Path("outputs/data_splits/2"))
     ap.add_argument("--data-dir", type=Path, default=Path("data/preprocessed/lotss"))
     ap.add_argument("--out-dir", type=Path, default=None,

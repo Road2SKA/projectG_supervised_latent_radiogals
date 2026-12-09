@@ -129,7 +129,7 @@ def test_legacy_mode_reads_only_train_sub_and_val(fixture_dirs, load_recorder, t
 
 def test_tuning_mode_reads_tuning_and_val_never_test(fixture_dirs, load_recorder, tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run1"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run1"
     _run(fixture_dirs, out_dir, ["--split-mode", "tuning", "--f", "1"])
 
     assert "train_tuning_idx_f1.npy" in load_recorder
@@ -177,7 +177,7 @@ def test_final_mode_with_eval_test_does_read_test_files(fixture_dirs, load_recor
 
 def test_tuning_mode_refuses_eval_test(fixture_dirs, tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_refused"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run_refused"
     with pytest.raises(SystemExit):
         _run(fixture_dirs, out_dir, ["--split-mode", "tuning", "--f", "1", "--eval-test"])
     assert not out_dir.exists()
@@ -186,7 +186,7 @@ def test_tuning_mode_refuses_eval_test(fixture_dirs, tmp_path, monkeypatch):
 def test_tuning_and_final_require_f(fixture_dirs, tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
     for mode in ("tuning", "final"):
-        out_dir = tmp_path / "outputs" / "grids_nested_seed2" / f"run_no_f_{mode}"
+        out_dir = tmp_path / "outputs" / "grid_classifiers" / f"run_no_f_{mode}"
         with pytest.raises(SystemExit):
             _run(fixture_dirs, out_dir, ["--split-mode", mode])
 
@@ -259,7 +259,7 @@ def test_byol_subdir_name_override_reads_only_the_override_dir(tmp_path, monkeyp
 
 def test_minimal_outputs_skips_history_and_probs_keeps_metrics(fixture_dirs, tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_minimal"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run_minimal"
     _run(fixture_dirs, out_dir, ["--minimal-outputs", "--split-mode", "final", "--f", "1", "--eval-test"])
 
     assert (out_dir / "config.json").exists()
@@ -272,7 +272,7 @@ def test_minimal_outputs_skips_history_and_probs_keeps_metrics(fixture_dirs, tmp
 
 def test_without_minimal_outputs_still_writes_history_and_probs(fixture_dirs, tmp_path, monkeypatch):
     monkeypatch.setenv("PERSIST_DIR", str(tmp_path))
-    out_dir = tmp_path / "outputs" / "grids_nested_seed2" / "run_full"
+    out_dir = tmp_path / "outputs" / "grid_classifiers" / "run_full"
     _run(fixture_dirs, out_dir, ["--split-mode", "final", "--f", "1", "--eval-test"])
 
     assert (out_dir / "history.json").exists()

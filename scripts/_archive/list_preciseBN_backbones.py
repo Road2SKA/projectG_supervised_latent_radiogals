@@ -70,7 +70,7 @@ def _production_aug_needed_set(persist_dir):
     head group at that fold reads --aug quart_ext_nonoise. sw/f here match
     the PRODUCTION cell's own string form (e.g. "0.0", "1.0"), not the
     labelfix-grid's ("0.5", "1")."""
-    grids_dir = persist_dir / "outputs" / "grids_nested_seed2"
+    grids_dir = persist_dir / "outputs" / "grid_classifiers"
     heads_grid_dir = grids_dir / "heads_v1"
     needed = set()
     for fold in FOLDS:
@@ -90,13 +90,13 @@ def _tuning_view_run_dir(persist_dir, fold):
     """Mirrors jobs/sbatch_grid_heads_nested_seed2_v1.sh's own backbone
     resolution exactly (PROD_BACKBONE_DIR special-case for lrconst, sweep-
     tree glob for lrstep)."""
-    scoring_dir = persist_dir / "outputs" / "hyperparameter_tuning_nested_seed2" / "scoring"
+    scoring_dir = persist_dir / "outputs" / "grid_byol" / "scoring"
     with open(scoring_dir / f"selection_v1_fold{fold}.json") as fh:
         selected = json.load(fh)["selected_config"]
     prod_run_name = "pd128_qext_v1_wd1e-3_lrconst"
     if selected == prod_run_name:
         return persist_dir / "outputs" / "byol_runs" / f"{prod_run_name}_sw0.0_f1" / "data_seed_2" / "training_seed_2"
-    sweep_root = persist_dir / "outputs" / "hyperparameter_tuning_nested_seed2" / "byol_runs"
+    sweep_root = persist_dir / "outputs" / "grid_byol" / "byol_runs"
     candidates = sorted(sweep_root.glob(f"{selected}_*"),
                          key=lambda p: p.stat().st_mtime, reverse=True)
     if not candidates:

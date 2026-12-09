@@ -1,5 +1,11 @@
 """Smoke-test jobs/byol_hyperparameter_tuning/sbatch_hpsweep_nested_seed2.sh in DRY_RUN mode.
 
+Script moved to jobs/_archive/ (2026-12-08 cleanup) -- the 32-config sweep
+it trains has already run and its output (outside this script's own
+_archive move) was archived too; kept ACTIVE here (not skipped) since
+DRY_RUN never touches that data, only prints the plan against the live
+outputs/data_splits/2/ structural files, which still exist.
+
 Context for outside readers: this repo is running a nested cross-validation
 scheme where the outer loop is 5 pre-computed "seed-2" folds (train/test
 index files under outputs/data_splits/2/cross_val_{0..4}/, generated once by
@@ -31,7 +37,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = REPO_ROOT / "jobs" / "byol_hyperparameter_tuning" / "sbatch_hpsweep_nested_seed2.sh"
+SCRIPT = REPO_ROOT / "jobs" / "_archive" / "sbatch_hpsweep_nested_seed2.sh"
 DATA_SPLITS_DIR = REPO_ROOT / "outputs" / "data_splits" / "2"
 
 N_CONFIGS = 32
