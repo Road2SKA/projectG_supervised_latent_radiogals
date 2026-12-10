@@ -89,6 +89,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from suplat.data.label_sets import class_names_for, filter_dataset_rows, is_pure_label_set
 from suplat.models.byol_models import BYOLEfficientNetB0
 from suplat.trainer.trainer import predict_from_logits
+from suplat.utils.path_remap import remap_legacy_outputs_path
 
 from train_head import build_head
 from train_supervised import build_model as build_supervised_model
@@ -295,7 +296,7 @@ def run_image_noise(prod_dir, byol_subdir, fold, device, global_img_std, persist
         for sw in IMAGE_SW_VALS:
             head_dir = resolve_head_dir(prod_dir, model_name, sw, fold)
             cfg = json.load(open(head_dir / "config.json"))
-            byol_run_dir = Path(cfg["run_dir"])
+            byol_run_dir = remap_legacy_outputs_path(Path(cfg["run_dir"]))
             byol_data_dir = byol_run_dir / "data" / cfg.get("byol_subdir_name", byol_subdir)
 
             backbone = _load_byol_backbone(byol_run_dir, byol_subdir, device)
@@ -360,7 +361,7 @@ def run_feature_noise(prod_dir, byol_subdir, fold, device, persist_dir):
         for sw in FEATURE_SW_VALS:
             head_dir = resolve_head_dir(prod_dir, model_name, sw, fold)
             cfg = json.load(open(head_dir / "config.json"))
-            byol_run_dir = Path(cfg["run_dir"])
+            byol_run_dir = remap_legacy_outputs_path(Path(cfg["run_dir"]))
             byol_data_dir = byol_run_dir / "data" / cfg.get("byol_subdir_name", byol_subdir)
 
             head_model, _ = _load_head(head_dir, device)

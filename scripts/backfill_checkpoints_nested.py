@@ -56,6 +56,9 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from suplat.utils.path_remap import remap_legacy_outputs_path
 
 HEAD_MODELS = ["linear", "mlp256", "mlp512x256"]
 GROUP_TAG_FOR = {"linear": "Linear", "mlp256": "MLP1", "mlp512x256": "MLP2"}
@@ -146,7 +149,7 @@ def backfill_head(prod_dir, tmp_root, persist_dir, model, sw, fold, byol_subdir_
     cfg = json.load(open(orig_dir / "config.json"))
     byol_subdir = cfg.get("byol_subdir_name", byol_subdir_default)
     extra_args = [
-        "--run-dir", cfg["run_dir"],
+        "--run-dir", str(remap_legacy_outputs_path(cfg["run_dir"])),
         "--byol-subdir-name", byol_subdir,
         "--splits-dir", cfg["splits_dir"],
         "--label-set", cfg["label_set"],

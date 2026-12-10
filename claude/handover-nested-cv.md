@@ -1440,8 +1440,11 @@ Next steps (not started)
   reporting it as "the" selected hyperparameter in any writeup.
 - Section 7's variant B (backbone fixed at f=1, classifier-only fraction
   sweep -- the original's Linear-probe curve, read from the legacy
-  finetuned_frac_cv5/) still has no nested job -- see stage 21(b). Cheap to
-  add (no BYOL retraining) but out of scope this round.
+  finetuned_frac_cv5/) -- decided NOT to build this (see stage 21(b) for
+  the original framing). At sw=0, variant A's backbone is already
+  f-independent (sw=0 training never depends on f, stage 6/21(a)), so
+  variant A's sw=0 points ARE "fixed backbone + classifier trained on
+  fraction f" -- exactly what variant B would add. No remaining gap.
 - jobs/sbatch_noise_robustness_nested_pbn.sh (+ _merge.sh) have NOT been
   submitted yet (DRY_RUN-verified only, stage 21) -- submit, then re-run
   classification_nested.ipynb's Section 8 cells to get real figures instead
