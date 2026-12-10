@@ -4,8 +4,9 @@ real use load/run a real EfficientNet-B0) is monkeypatched to small
 deterministic stand-ins -- these tests check the NEW orchestration this
 script introduces (nested path resolution, --byol-subdir-name passthrough
 honoring config.json's own recorded value, noise injection wiring, the
-hard noise_level==0 production-match assertion), not generic ML code
-unchanged from noise_robustness_v2.py.
+feature-path's hard noise_level==0 production-match assertion and the
+image-path's embedding-check-instead-of-score-assert relaxation), not
+generic ML code unchanged from noise_robustness_v2.py.
 """
 import json
 import sys
@@ -71,6 +72,97 @@ def test_assert_matches_production_raises_on_mismatch(tmp_path):
     computed = {"macro_f1": 0.50, "accuracy": 0.50}
     with pytest.raises(AssertionError, match="does not reproduce"):
         nrn._assert_matches_production("label", orig_dir, computed)
+
+
+def test_check_image_noise0_embeddings_passes_and_logs_score_diff_without_raising(tmp_path, capsys):
+    byol_data_dir = tmp_path / "byol"
+    byol_data_dir.mkdir()
+    stored = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32)
+    np.save(byol_data_dir / "test_encodings.npy", stored)
+    test_rows = np.array([0, 1, 2])
+    enc0 = stored + 1e-6  # per-row rel diff << rel_tol=1e-3
+
+    orig_dir = tmp_path / "orig"
+    orig_dir.mkdir()
+    with open(orig_dir / "test_metrics.json", "w") as fh:
+        json.dump({"test_macro_f1": 0.70, "test_accuracy": 0.70}, fh)
+    computed = {"macro_f1": 0.69, "accuracy": 0.695}  # deliberately different -- must NOT raise
+
+    nrn._check_image_noise0_embeddings("label", byol_data_dir, test_rows, enc0, orig_dir, computed)
+    out = capsys.readouterr().out
+    assert "embedding check" in out
+    assert "median=" in out and "p99=" in out and "max=" in out
+    assert "not asserted" in out
+
+
+def test_check_image_noise0_embeddings_cancels_noisy_near_zero_dims_within_a_row(tmp_path):
+    """A row with one large, essentially-unchanged dim and a few other
+    dims that are individually very noisy in RELATIVE terms (near-zero
+    stored value, small absolute diff) must still pass -- the per-row
+    vector norm is dominated by the large dim, exactly the failure mode
+    an element-wise check (np.isclose) would have wrongly flagged."""
+    byol_data_dir = tmp_path / "byol"
+    byol_data_dir.mkdir()
+    stored = np.array([[1000.0, 1e-5, -2e-5, 3e-5]], dtype=np.float32)
+    np.save(byol_data_dir / "test_encodings.npy", stored)
+    test_rows = np.array([0])
+    # near-zero dims each move by ~1e-4 (huge per-element relative ratio),
+    # the large dim barely moves at all -- row norm diff is still tiny
+    # relative to the row's own norm (dominated by the 1000.0 entry).
+    enc0 = np.array([[1000.01, 1.1e-4, -1.3e-4, 2.0e-4]], dtype=np.float32)
+
+    orig_dir = tmp_path / "orig"
+    orig_dir.mkdir()
+    with open(orig_dir / "test_metrics.json", "w") as fh:
+        json.dump({"test_macro_f1": 0.5, "test_accuracy": 0.5}, fh)
+    computed = {"macro_f1": 0.5, "accuracy": 0.5}
+
+    nrn._check_image_noise0_embeddings("label", byol_data_dir, test_rows, enc0, orig_dir, computed)
+
+
+def test_check_image_noise0_embeddings_raises_and_reports_percentiles_on_mismatch(tmp_path, capsys):
+    byol_data_dir = tmp_path / "byol"
+    byol_data_dir.mkdir()
+    # row 0: identical (rel=0). row 1: entire vector doubled (rel=1.0, way over rel_tol).
+    stored = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    np.save(byol_data_dir / "test_encodings.npy", stored)
+    test_rows = np.array([0, 1])
+    enc0 = np.array([[1.0, 2.0], [6.0, 8.0]], dtype=np.float32)
+
+    orig_dir = tmp_path / "orig"
+    orig_dir.mkdir()
+    with open(orig_dir / "test_metrics.json", "w") as fh:
+        json.dump({"test_macro_f1": 0.5, "test_accuracy": 0.5}, fh)
+    computed = {"macro_f1": 0.5, "accuracy": 0.5}
+
+    with pytest.raises(AssertionError, match="diverge from stored") as exc_info:
+        nrn._check_image_noise0_embeddings("label", byol_data_dir, test_rows, enc0, orig_dir, computed)
+    msg = str(exc_info.value)
+    assert "max per-row rel diff=" in msg
+    assert "median=" in msg and "p99=" in msg
+    assert "worst row=1" in msg
+
+
+def test_log_image_noise0_scores_never_raises_on_large_score_mismatch(tmp_path, capsys):
+    with open(tmp_path / "test_metrics.json", "w") as fh:
+        json.dump({"test_macro_f1": 0.9, "test_accuracy": 0.9}, fh)
+    computed = {"macro_f1": 0.1, "accuracy": 0.1}  # huge diff -- must not raise, only log
+    nrn._log_image_noise0_scores("label", tmp_path, computed)
+    assert "not asserted" in capsys.readouterr().out
+
+
+def test_add_image_noise_relative_columns_baseline_is_recomputed_noise0():
+    rows = [
+        {"model": "linear", "sw": 0.0, "fold": 0, "macro_f1": 0.8, "accuracy": 0.8, "noise_level": 0.0},
+        {"model": "linear", "sw": 0.0, "fold": 0, "macro_f1": 0.6, "accuracy": 0.65, "noise_level": 0.5},
+        {"model": "supervised", "sw": None, "fold": 0, "macro_f1": 0.7, "accuracy": 0.7, "noise_level": 0.0},
+    ]
+    out = nrn._add_image_noise_relative_columns(rows)
+    by_key = {(r["model"], r["noise_level"]): r for r in out}
+    assert by_key[("linear", 0.0)]["macro_f1_rel"] == pytest.approx(0.0)
+    assert by_key[("linear", 0.5)]["macro_f1_rel"] == pytest.approx(0.6 - 0.8)
+    assert by_key[("linear", 0.5)]["accuracy_rel"] == pytest.approx(0.65 - 0.8)
+    assert by_key[("supervised", 0.0)]["macro_f1_rel"] == pytest.approx(0.0)
 
 
 def test_merge_concatenates_fold_parts(tmp_path):
@@ -222,6 +314,12 @@ def test_run_image_noise_level0_matches_production_with_fake_models(fake_env, mo
     # images, to build a matching test_metrics.json/test_probs.npy fixture
     # (satisfying the hard noise_level==0 production-match assertion).
     enc = _fake_encode(None, test_images_clean, "cpu")
+    # The image path's new noise_level==0 check compares this recomputed
+    # `enc` against the STORED byol_preciseBN test_encodings.npy -- in this
+    # fixture they must be the identical array (real re-encoding only
+    # drifts by ordinary float noise, not an unrelated random fixture), so
+    # overwrite _build_byol_run_dir's placeholder random one.
+    np.save(byol_data_dir / "test_encodings.npy", enc)
     from sklearn.preprocessing import StandardScaler
     train_rows = np.arange(N_TRAIN)
     clean_train = np.load(byol_data_dir / "labelled_train_encodings.npy")

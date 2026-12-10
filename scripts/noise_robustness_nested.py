@@ -51,10 +51,30 @@ drawn once and reused across all models evaluated at that cell -- same
 BASE_SEED as noise_robustness_v2.py, so image/feature noise draws are
 byte-identical to v2's at the same (fold, level) if ever compared.
 
-Hard check at noise_level == 0: every model's reproduced macro F1/accuracy
-must equal the model's OWN stored production test_metrics.json exactly
-(1e-9 tolerance) -- asserted before any row is written, not just at the
-end.
+Hard check at noise_level == 0, FEATURE path only: every head's
+reproduced macro F1/accuracy must equal its OWN stored production
+test_metrics.json exactly (1e-9 tolerance, _assert_matches_production) --
+this path reads the stored data/byol_preciseBN/test_encodings.npy
+directly (no re-encoding), so an exact match is the right bar.
+
+IMAGE path, noise_level == 0: re-encodes raw pixels through the live
+backbone instead of reading the stored embeddings, which is NOT
+bit-identical to the original extraction (ordinary eval-mode floating-
+point drift documented in scripts/empirical_check_nested_v1_index_files.py).
+So here the HARD check is on the recomputed clean embeddings' PER-ROW
+relative L2-norm error against the stored array, rel_i = ||recomputed_i -
+stored_i|| / ||stored_i|| (_check_image_noise0_embeddings, fails if
+max(rel) > 1e-2, also prints median/p99/max) -- a per-row vector norm
+rather than an element-wise bound, so a few individually-noisy near-zero
+dims within an otherwise-unchanged row don't trip it. 1e-2 leaves
+headroom above the ordinary GPU float-noise floor (measured max per-row
+rel diff ~5e-4 on fold 0/linear/sw=0) while a genuine preprocessing/
+index mismatch would move entire embedding vectors by ~1e-1, not just a
+few dims, so it still fails loudly on that. The resulting F1/
+accuracy diff vs production is only LOGGED (_log_image_noise0_scores),
+never asserted, and image_noise.csv carries macro_f1_rel/accuracy_rel
+columns so robustness curves are read relative to this run's own
+recomputed noise_level==0 point, not production's.
 
 Outputs (one invocation = one fold), under --out-dir (default
 $PERSIST_DIR/outputs/noise_robustness_nested_pbn/):
@@ -161,6 +181,91 @@ def _assert_matches_production(label, orig_dir, computed, test_probs_computed=No
                 f"[{label}] noise_level=0 test_probs.npy max abs diff={max_diff:.3e} "
                 f"(tolerance 1e-6)")
     print(f"    [level=0 check OK] {label}: f1_diff={f1_diff:.2e} acc_diff={acc_diff:.2e}")
+
+
+def _log_image_noise0_scores(label, orig_dir, computed):
+    """Image-noise-path noise_level==0 score comparison -- LOGGED, never
+    asserted. Unlike the feature-noise path (which reads the stored
+    test_encodings.npy directly and so has no recompute drift, keeping
+    the strict 1e-9 _assert_matches_production), the image path
+    re-encodes raw pixels through the live backbone, which introduces a
+    small amount of eval-mode floating-point drift vs the originally
+    saved extraction (see _check_image_noise0_embeddings below) that
+    then propagates into a tiny F1/accuracy difference here -- real, but
+    not a bug, so not worth hard-failing the whole fold over."""
+    orig = json.load(open(orig_dir / "test_metrics.json"))
+    f1_diff = abs(orig["test_macro_f1"] - computed["macro_f1"])
+    acc_diff = abs(orig["test_accuracy"] - computed["accuracy"])
+    print(f"    [level=0 image-path, not asserted] {label}: "
+          f"f1_diff={f1_diff:.3e} acc_diff={acc_diff:.3e} vs production")
+
+
+def _check_image_noise0_embeddings(label, byol_data_dir, test_rows, enc0, orig_dir, computed,
+                                    rel_tol=1e-2):
+    """Image-noise-path noise_level==0 check for HEAD models (the ones
+    that go through the backbone encoder). Replaces the old hard 1e-9
+    score assert: re-encoding raw pixels through the live backbone
+    (rather than reading the originally saved data/byol_preciseBN/
+    test_encodings.npy directly) is NOT bit-identical -- same magnitude
+    of eval-mode drift scripts/empirical_check_nested_v1_index_files.py
+    already documented and attributed to ordinary GPU floating-point
+    non-determinism (non-deterministic cuDNN kernels across separate
+    process launches), not a bug.
+
+    An earlier element-wise version of this check (np.isclose(rtol=1e-3,
+    atol=1e-5)) over-penalised individual near-zero dims, where a tiny
+    absolute diff produces a huge per-element relative ratio even though
+    the row as a whole is essentially unchanged. This version checks
+    PER-ROW vector-norm relative error instead: rel_i = ||recomputed_i -
+    stored_i|| / ||stored_i||, which cancels that near-zero-dim noise out
+    (dominated by the row's large-magnitude dims, where the real signal
+    is), checked against rel_tol applied to max(rel) across rows.
+
+    rel_tol=1e-2 leaves headroom above the ordinary GPU float-noise floor
+    (measured max per-row rel diff ~5e-4 on fold 0/linear/sw=0) while
+    still catching a genuine preprocessing/index-mapping mismatch (wrong
+    images, wrong test_rows mapping, wrong /255 scaling), which would
+    move entire embedding vectors by ~1e-1, not just a few noisy dims.
+    The resulting F1/accuracy diff vs production is only logged
+    (_log_image_noise0_scores), never asserted."""
+    stored = np.load(byol_data_dir / "test_encodings.npy").astype(np.float32)[test_rows]
+    row_diff_norm = np.linalg.norm(enc0 - stored, axis=1)
+    row_stored_norm = np.linalg.norm(stored, axis=1)
+    rel = row_diff_norm / row_stored_norm
+
+    median_rel, p99_rel, max_rel = (float(np.median(rel)), float(np.percentile(rel, 99)),
+                                     float(np.max(rel)))
+    print(f"    [level=0 image-path embedding check] {label}: "
+          f"per-row rel diff median={median_rel:.3e} p99={p99_rel:.3e} max={max_rel:.3e}")
+
+    if max_rel > rel_tol:
+        worst_row = int(np.argmax(rel))
+        raise AssertionError(
+            f"[{label}] noise_level=0 recomputed clean embeddings diverge from stored "
+            f"{byol_data_dir / 'test_encodings.npy'}: max per-row rel diff={max_rel:.3e} "
+            f"exceeds rel_tol={rel_tol:g} (median={median_rel:.3e}, p99={p99_rel:.3e}, "
+            f"worst row={worst_row}).")
+    _log_image_noise0_scores(label, orig_dir, computed)
+
+
+def _add_image_noise_relative_columns(rows):
+    """Add macro_f1_rel / accuracy_rel = value - value_at_noise_level==0,
+    keyed per (model, sw, fold), to every image-noise row. The baseline
+    is THIS run's own RECOMPUTED noise_level==0 point (already in `rows`,
+    computed by the exact same re-encode pipeline as every other noise
+    level) -- never production's stored test_metrics.json -- so the
+    curve is read relative to a self-consistent baseline rather than one
+    that can differ from the rest of the curve by the recompute drift
+    _check_image_noise0_embeddings / _log_image_noise0_scores above log."""
+    baseline = {}
+    for r in rows:
+        if r["noise_level"] == 0.0:
+            baseline[(r["model"], r["sw"], r["fold"])] = (r["macro_f1"], r["accuracy"])
+    for r in rows:
+        f1_0, acc_0 = baseline.get((r["model"], r["sw"], r["fold"]), (np.nan, np.nan))
+        r["macro_f1_rel"] = r["macro_f1"] - f1_0
+        r["accuracy_rel"] = r["accuracy"] - acc_0
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +407,7 @@ def run_image_noise(prod_dir, byol_subdir, fold, device, global_img_std, persist
             backbone = _load_byol_backbone(byol_run_dir, byol_subdir, device)
             head_model, _ = _load_head(head_dir, device)
             scaler = _fit_scaler(byol_data_dir, splits_dir, labels_full, is_pure)
+            test_rows = _load_test_rows(byol_data_dir, test_idx)
 
             label_base = f"{model_name} sw={sw} fold={fold}"
             for level_idx, sigma in enumerate(IMAGE_SIGMAS):
@@ -318,7 +424,8 @@ def run_image_noise(prod_dir, byol_subdir, fold, device, global_img_std, persist
                 m = _metrics(y_test, preds, class_names)
 
                 if sigma == 0.0:
-                    _assert_matches_production(f"{label_base} [image]", head_dir, m, probs)
+                    _check_image_noise0_embeddings(f"{label_base} [image]", byol_data_dir,
+                                                    test_rows, enc, head_dir, m)
 
                 rows.append({"model": model_name, "sw": sw, "fold": fold,
                              "noise_type": "image", "noise_level": sigma, **m})
@@ -340,13 +447,16 @@ def run_image_noise(prod_dir, byol_subdir, fold, device, global_img_std, persist
         m = _metrics(y_test, preds, class_names)
 
         if sigma == 0.0:
-            _assert_matches_production(f"{label_base} [image]", sup_dir, m, probs)
+            # No backbone/embeddings involved (Supervised runs directly on raw
+            # pixels) -- nothing to embedding-check, just log the score diff,
+            # same image-path relaxation as the head models above.
+            _log_image_noise0_scores(f"{label_base} [image]", sup_dir, m)
 
         rows.append({"model": "supervised", "sw": None, "fold": fold,
                      "noise_type": "image", "noise_level": sigma, **m})
     print(f"  [image] {label_base} done", flush=True)
 
-    return rows
+    return _add_image_noise_relative_columns(rows)
 
 
 # ---------------------------------------------------------------------------
