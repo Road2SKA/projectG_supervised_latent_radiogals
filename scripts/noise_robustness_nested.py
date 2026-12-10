@@ -283,17 +283,36 @@ def _load_test_split(persist_dir, fold):
     return labels_full, is_pure, class_names, test_idx, y_test, splits_dir
 
 
-def _load_train_rows_for_scaler(byol_dir, splits_dir, labels_full, is_pure):
+def _train_idx_path_for(splits_dir, split_mode, f):
+    """Mirrors train_head.py's train_path selection exactly (its
+    split_mode == "legacy" vs "tuning" vs "final" branch, --f-given
+    case only -- every nested-v1 head is trained with --f given). Every
+    production head's config.json records split_mode="final", f=1.0, so
+    this resolves to train_final_idx_f1.npy -- NOT train_sub_idx_f1.npy
+    (the legacy file), which is a different, non-identical training set
+    (confirmed: 4860 vs 5468 raw rows, only 4388 overlapping) and was
+    the actual cause of the noise_level=0 macro-F1 mismatch this
+    function replaces a (wrong) hardcoded version of."""
+    f_str = str(int(f)) if f == int(f) else str(f)
+    if split_mode == "legacy":
+        return splits_dir / f"train_sub_idx_f{f_str}.npy"
+    elif split_mode == "tuning":
+        return splits_dir / f"train_tuning_idx_f{f_str}.npy"
+    else:  # "final"
+        return splits_dir / f"train_final_idx_f{f_str}.npy"
+
+
+def _load_train_rows_for_scaler(byol_dir, splits_dir, labels_full, is_pure, split_mode, f):
     """Reproduces train_head.py's train_rows/X_train_clean derivation
-    exactly (--f 1, --aug off path), so StandardScaler.fit() here is
+    exactly (--aug off path, --f given), so StandardScaler.fit() here is
     identical to the one train_head.py fit internally (and discarded)
     during training."""
     train_index = np.load(byol_dir / "train_index.npy")
     index_to_row = {int(idx): row for row, idx in enumerate(train_index)}
-    train_sub_idx_raw = np.load(splits_dir / "train_sub_idx_f1.npy")
-    train_sub_idx, _ = filter_dataset_rows(labels_full, train_sub_idx_raw, LABEL_SET, is_pure,
-                                            assert_filtered=False)
-    return np.array([index_to_row[int(i)] for i in train_sub_idx], dtype=np.int64)
+    train_idx_raw = np.load(_train_idx_path_for(splits_dir, split_mode, f))
+    train_idx, _ = filter_dataset_rows(labels_full, train_idx_raw, LABEL_SET, is_pure,
+                                        assert_filtered=False)
+    return np.array([index_to_row[int(i)] for i in train_idx], dtype=np.int64)
 
 
 def _load_test_rows(byol_dir, test_idx):
@@ -302,8 +321,9 @@ def _load_test_rows(byol_dir, test_idx):
     return np.array([test_index_to_row[int(i)] for i in test_idx], dtype=np.int64)
 
 
-def _fit_scaler(byol_dir, splits_dir, labels_full, is_pure):
-    train_rows = _load_train_rows_for_scaler(byol_dir, splits_dir, labels_full, is_pure)
+def _fit_scaler(byol_dir, splits_dir, labels_full, is_pure, split_mode, f):
+    train_rows = _load_train_rows_for_scaler(byol_dir, splits_dir, labels_full, is_pure,
+                                              split_mode, f)
     clean = np.load(byol_dir / "labelled_train_encodings.npy").astype(np.float32)
     scaler = StandardScaler()
     scaler.fit(clean[train_rows])
@@ -406,7 +426,8 @@ def run_image_noise(prod_dir, byol_subdir, fold, device, global_img_std, persist
 
             backbone = _load_byol_backbone(byol_run_dir, byol_subdir, device)
             head_model, _ = _load_head(head_dir, device)
-            scaler = _fit_scaler(byol_data_dir, splits_dir, labels_full, is_pure)
+            scaler = _fit_scaler(byol_data_dir, splits_dir, labels_full, is_pure,
+                                  cfg["split_mode"], cfg["f"])
             test_rows = _load_test_rows(byol_data_dir, test_idx)
 
             label_base = f"{model_name} sw={sw} fold={fold}"
@@ -475,7 +496,8 @@ def run_feature_noise(prod_dir, byol_subdir, fold, device, persist_dir):
             byol_data_dir = byol_run_dir / "data" / cfg.get("byol_subdir_name", byol_subdir)
 
             head_model, _ = _load_head(head_dir, device)
-            scaler = _fit_scaler(byol_data_dir, splits_dir, labels_full, is_pure)
+            scaler = _fit_scaler(byol_data_dir, splits_dir, labels_full, is_pure,
+                                  cfg["split_mode"], cfg["f"])
             feat_std = scaler.scale_.astype(np.float32)   # per-dim std of clean train encodings
 
             test_rows = _load_test_rows(byol_data_dir, test_idx)

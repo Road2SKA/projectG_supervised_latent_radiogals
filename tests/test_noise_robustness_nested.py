@@ -34,6 +34,46 @@ def test_checkpoint_filename_for():
     assert nrn.checkpoint_filename_for("anything_else") == "byol_model_best_preciseBN.pt"
 
 
+def test_train_idx_path_for_final_is_not_legacy(tmp_path):
+    """Regression test: every production head's config.json records
+    split_mode="final" (f=1.0), which train_head.py reads from
+    train_final_idx_f1.npy -- a DIFFERENT file from the legacy
+    train_sub_idx_f1.npy this script used to hardcode regardless of
+    split_mode. Fitting the StandardScaler on the wrong file's rows
+    silently produced a slightly different scaler (same accuracy, but
+    macro-F1 off by ~1e-3) instead of an obvious crash."""
+    assert (nrn._train_idx_path_for(tmp_path, "final", 1.0)
+            == tmp_path / "train_final_idx_f1.npy")
+    assert (nrn._train_idx_path_for(tmp_path, "legacy", 1.0)
+            == tmp_path / "train_sub_idx_f1.npy")
+    assert (nrn._train_idx_path_for(tmp_path, "tuning", 1.0)
+            == tmp_path / "train_tuning_idx_f1.npy")
+
+
+def test_load_train_rows_for_scaler_uses_split_mode_specific_file(tmp_path):
+    from suplat.data.label_sets import is_pure_label_set
+    byol_dir = tmp_path / "byol"
+    byol_dir.mkdir()
+    np.save(byol_dir / "train_index.npy", np.arange(20))
+
+    splits_dir = tmp_path / "splits"
+    splits_dir.mkdir()
+    np.save(splits_dir / "train_sub_idx_f1.npy", np.arange(0, 10))
+    np.save(splits_dir / "train_final_idx_f1.npy", np.arange(5, 15))
+
+    labels_full = np.zeros((20, 20), dtype=np.int64)
+    labels_full[:, 0] = 1  # all FRI -- is_pure filtering keeps every row
+    is_pure = is_pure_label_set(nrn.LABEL_SET)
+
+    legacy_rows = nrn._load_train_rows_for_scaler(byol_dir, splits_dir, labels_full, is_pure,
+                                                   "legacy", 1.0)
+    final_rows = nrn._load_train_rows_for_scaler(byol_dir, splits_dir, labels_full, is_pure,
+                                                  "final", 1.0)
+    assert legacy_rows.tolist() == list(range(0, 10))
+    assert final_rows.tolist() == list(range(5, 15))
+    assert legacy_rows.tolist() != final_rows.tolist()
+
+
 def test_noise_rng_deterministic_and_kind_disjoint():
     r1 = nrn._noise_rng("image", fold=0, level_idx=2)
     r2 = nrn._noise_rng("image", fold=0, level_idx=2)
@@ -215,6 +255,12 @@ def _build_splits(persist_dir, fold, n_total=30):
     train_sub_idx = np.arange(0, N_TRAIN)
     np.save(splits_dir / "test_idx.npy", test_idx)
     np.save(splits_dir / "train_sub_idx_f1.npy", train_sub_idx)
+    # production heads are all trained with split_mode="final" (see
+    # _build_head_run's cfg), which reads train_final_idx_f1.npy, not the
+    # legacy train_sub_idx_f1.npy above -- same content here since this
+    # fixture doesn't care about the (legacy vs final) split DIFFERING,
+    # only that the right file is read.
+    np.save(splits_dir / "train_final_idx_f1.npy", train_sub_idx)
     return test_idx, train_sub_idx
 
 
@@ -238,7 +284,8 @@ def _build_head_run(prod_dir, model_name, sw, fold, byol_run_dir, byol_subdir_na
     run_dir.mkdir(parents=True)
     cfg = {"run_dir": str(byol_run_dir), "byol_subdir_name": byol_subdir_name,
            "splits_dir": str(splits_dir), "input": "encoder", "hidden": "", "in_dim": in_dim,
-           "n_classes": n_classes, "label_set": "initial_pure", "f": 1.0}
+           "n_classes": n_classes, "label_set": "initial_pure", "f": 1.0,
+           "split_mode": "final"}
     with open(run_dir / "config.json", "w") as fh:
         json.dump(cfg, fh)
 
