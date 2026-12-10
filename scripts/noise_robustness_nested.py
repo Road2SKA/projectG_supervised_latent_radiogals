@@ -321,12 +321,24 @@ def _load_test_rows(byol_dir, test_idx):
     return np.array([test_index_to_row[int(i)] for i in test_idx], dtype=np.int64)
 
 
-def _fit_scaler(byol_dir, splits_dir, labels_full, is_pure, split_mode, f):
+def _fit_scaler(byol_dir, splits_dir, labels_full, is_pure, split_mode, f, aug):
+    """Mirrors train_head.py's StandardScaler fit exactly, including its
+    --aug branch: aug == "off" fits on the clean train embedding alone;
+    any other value fits on ALL K augmented views of the same train
+    rows, stacked (never the clean embedding) -- e.g. fold 2's Linear
+    heads are trained with aug="quart_ext_nonoise", every other
+    fold/head in production with aug="off"."""
     train_rows = _load_train_rows_for_scaler(byol_dir, splits_dir, labels_full, is_pure,
                                               split_mode, f)
-    clean = np.load(byol_dir / "labelled_train_encodings.npy").astype(np.float32)
     scaler = StandardScaler()
-    scaler.fit(clean[train_rows])
+    if aug == "off":
+        clean = np.load(byol_dir / "labelled_train_encodings.npy").astype(np.float32)
+        scaler.fit(clean[train_rows])
+    else:
+        aug_views = np.load(byol_dir / f"labelled_train_encodings_aug-{aug}.npy").astype(np.float32)
+        d = aug_views.shape[-1]
+        stacked = aug_views[:, train_rows, :].reshape(-1, d)
+        scaler.fit(stacked)
     return scaler
 
 
@@ -427,7 +439,7 @@ def run_image_noise(prod_dir, byol_subdir, fold, device, global_img_std, persist
             backbone = _load_byol_backbone(byol_run_dir, byol_subdir, device)
             head_model, _ = _load_head(head_dir, device)
             scaler = _fit_scaler(byol_data_dir, splits_dir, labels_full, is_pure,
-                                  cfg["split_mode"], cfg["f"])
+                                  cfg["split_mode"], cfg["f"], cfg["aug"])
             test_rows = _load_test_rows(byol_data_dir, test_idx)
 
             label_base = f"{model_name} sw={sw} fold={fold}"
@@ -497,8 +509,8 @@ def run_feature_noise(prod_dir, byol_subdir, fold, device, persist_dir):
 
             head_model, _ = _load_head(head_dir, device)
             scaler = _fit_scaler(byol_data_dir, splits_dir, labels_full, is_pure,
-                                  cfg["split_mode"], cfg["f"])
-            feat_std = scaler.scale_.astype(np.float32)   # per-dim std of clean train encodings
+                                  cfg["split_mode"], cfg["f"], cfg["aug"])
+            feat_std = scaler.scale_.astype(np.float32)   # per-dim std of the scaler's own fit data
 
             test_rows = _load_test_rows(byol_data_dir, test_idx)
             test_clean = np.load(byol_data_dir / "test_encodings.npy").astype(np.float32)

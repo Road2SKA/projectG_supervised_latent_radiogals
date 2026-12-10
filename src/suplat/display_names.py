@@ -15,7 +15,7 @@ touches any existing on-disk result.
 """
 
 DISPLAY_NAMES = {
-    "linear": "Linear probe",
+    "linear": "Linear",
     "mlp256": "MLP1",
     "mlp512x256": "MLP2",
     "knn": "KNN",

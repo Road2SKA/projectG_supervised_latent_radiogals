@@ -74,6 +74,49 @@ def test_load_train_rows_for_scaler_uses_split_mode_specific_file(tmp_path):
     assert legacy_rows.tolist() != final_rows.tolist()
 
 
+def test_fit_scaler_uses_stacked_aug_views_when_aug_is_not_off(tmp_path):
+    """Regression test: fold 2's Linear heads are trained with
+    aug="quart_ext_nonoise" (every other production fold/head is
+    aug="off"). train_head.py fits the StandardScaler on ALL K stacked
+    augmented views of the train rows in that case, never the clean
+    embedding alone -- this script used to always fit on the clean
+    embedding regardless of aug, silently producing a different scaler
+    (same bug shape as the split_mode mismatch: no crash, just a wrong
+    noise_level==0 macro-F1/accuracy)."""
+    from suplat.data.label_sets import is_pure_label_set
+
+    byol_dir = tmp_path / "byol"
+    byol_dir.mkdir()
+    n_total, d = 20, 3
+    np.save(byol_dir / "train_index.npy", np.arange(n_total))
+
+    splits_dir = tmp_path / "splits"
+    splits_dir.mkdir()
+    train_idx = np.arange(0, 10)
+    np.save(splits_dir / "train_final_idx_f1.npy", train_idx)
+
+    labels_full = np.zeros((n_total, 20), dtype=np.int64)
+    labels_full[:, 0] = 1
+    is_pure = is_pure_label_set(nrn.LABEL_SET)
+
+    rng = np.random.default_rng(0)
+    clean = rng.normal(size=(n_total, d)).astype(np.float32)
+    np.save(byol_dir / "labelled_train_encodings.npy", clean)
+    k = 4
+    aug_views = rng.normal(loc=5.0, size=(k, n_total, d)).astype(np.float32)
+    np.save(byol_dir / "labelled_train_encodings_aug-quart_ext_nonoise.npy", aug_views)
+
+    scaler_off = nrn._fit_scaler(byol_dir, splits_dir, labels_full, is_pure, "final", 1.0, "off")
+    scaler_aug = nrn._fit_scaler(byol_dir, splits_dir, labels_full, is_pure, "final", 1.0,
+                                  "quart_ext_nonoise")
+
+    expected_off_mean = clean[train_idx].mean(axis=0)
+    expected_aug_mean = aug_views[:, train_idx, :].reshape(-1, d).mean(axis=0)
+    assert np.allclose(scaler_off.mean_, expected_off_mean)
+    assert np.allclose(scaler_aug.mean_, expected_aug_mean)
+    assert not np.allclose(scaler_off.mean_, scaler_aug.mean_)
+
+
 def test_noise_rng_deterministic_and_kind_disjoint():
     r1 = nrn._noise_rng("image", fold=0, level_idx=2)
     r2 = nrn._noise_rng("image", fold=0, level_idx=2)
@@ -285,7 +328,7 @@ def _build_head_run(prod_dir, model_name, sw, fold, byol_run_dir, byol_subdir_na
     cfg = {"run_dir": str(byol_run_dir), "byol_subdir_name": byol_subdir_name,
            "splits_dir": str(splits_dir), "input": "encoder", "hidden": "", "in_dim": in_dim,
            "n_classes": n_classes, "label_set": "initial_pure", "f": 1.0,
-           "split_mode": "final"}
+           "split_mode": "final", "aug": "off"}
     with open(run_dir / "config.json", "w") as fh:
         json.dump(cfg, fh)
 
