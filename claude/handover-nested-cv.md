@@ -1327,6 +1327,102 @@ d. Re-ran the real script TWICE this round and hit the exact trap stage
    classification_nested.ipynb itself was NOT re-executed this round --
    still pending, see next steps.
 
+21. classification_nested.ipynb Sections 7/8 ported (Phase 1 gap-check +
+    Phase 2 port, 2026-12-10)
+-------------------------------------------------------------------------------
+Phase 1 (report only, no edits) checked what classification.ipynb's Section
+7 (label fraction + hyperparameter sweep) and Section 8 (noise robustness)
+need, against what the nested pipeline (final_byol/final_classifiers/
+grid_byol/grid_classifiers) actually has:
+
+a. 7.1/7.2 variant A (BYOL pretrained at f, matched backbone+classifier):
+   FULL DATA ALREADY EXISTS, no new job needed. final_byol/byol_runs/ has
+   every fold's own v1-selected config retrained at sw in {0, 0.05, 0.1} x
+   f in {0.05, 0.1, 0.25, 0.5, 1} (plus sw in {0.5, 1, 10} @ f=1) -- stage
+   6's "13 (sw,f) pairs x 5 folds" plus the reused sw=0 backbones = 18
+   points/fold, all present on disk (verified against the real directory
+   tree, lrconst: folds 1/2/4, lrstep: folds 0/3). final_classifiers/
+   summary/{long,means,paired}.csv already carry the matched-fraction
+   classifier results against those exact backbones under task="fractions"
+   (confirmed f-matched via summarise_production_seed2.py's own comment at
+   line ~397 plus a direct config.json run_dir cross-check) -- this was the
+   KEY finding that overturned the OLD (stale) placeholder cells' claim
+   that nested had no matched-fraction variant at all.
+
+b. 7.1/7.2 variant B (backbone fixed at f=1, classifier-only fraction
+   sweep): confirmed genuinely MISSING, no nested equivalent -- the
+   original read this from the legacy, non-nested outputs/classifiers/
+   finetuned_frac_cv5/. User chose NOT to build this in Phase 2 (would need
+   a new classifier-only job; cheap since the f=1 backbone embeddings and
+   the per-fold fraction-label index files under outputs/data_splits/2/
+   cross_val_<k>/ already exist -- no BYOL retraining needed -- but out of
+   scope for this round).
+
+c. 7.3 heatmap: NOT buildable from grid_byol (its tuningview/selection hold
+   the sw=0 ARCHITECTURE-selection grid -- pd/aug/wd/lr-schedule/VICReg
+   axes, single f=1 point -- wrong axes entirely for an f x sw heatmap).
+   IS buildable from the SAME final_classifiers summary data as (a) --
+   task="fractions" (sw 0/0.05/0.1 x f 0.05-1) union task="wsup" (sw
+   0/0.05/0.1/0.5/1/10 @ f=1) -- but only for Linear/MLP1/MLP2: RF/KNN were
+   never swept across fractions (final_classifiers/fractions/ has no
+   RF_*/KNN_* family, only wsup/ at f=1), so a heatmap cell including them
+   would be mostly blank. User chose Linear/MLP1/MLP2 only.
+
+d. Section 8: scripts/noise_robustness_nested.py ALREADY EXISTED (517
+   lines, written in an earlier session) but its own docstring said "no
+   checkpoints exist yet" -- confirmed STALE: outputs/final_classifiers/
+   {wsup,fractions}/*/.../cross_val_<k>/model.pt checkpoints now exist
+   (scripts/backfill_checkpoints_nested.py has run). No sbatch job existed
+   for it. User chose to have one written.
+
+Phase 2 (after user's go: variant A port + 7.3 heatmap [Linear/MLP1/MLP2
+only] + Section 8 job):
+
+e. jobs/sbatch_noise_robustness_nested_pbn.sh (NEW, --array=0-4, one fold
+   per task, image+feature noise, resumable via a bash-level skip check
+   since the python script itself has none) + jobs/
+   sbatch_noise_robustness_nested_pbn_merge.sh (NEW, single task,
+   --merge). No --minimal-outputs (that flag only exists on train_head.py/
+   train_knn_rf.py -- this is a pure evaluation script, not a trainer).
+   Both verified with DRY_RUN=1 locally (echoes the correct `python
+   scripts/noise_robustness_nested.py --fold <k>` / `--merge` command,
+   does not touch disk) -- NEITHER SUBMITTED. Log dir outputs/logs/
+   nested_v1/noise_robustness_pbn/ created (mkdir -p, not a job) per
+   CLAUDE.md's logging rule.
+
+f. tests/test_pbn_job_out_dirs_allowed.py's GRID_DIR=/PROD_DIR= guard
+   (added in an earlier session to catch prod_heads/prod_knn_rf's
+   allowed_roots whitelist bug) globs ALL jobs/*_pbn.sh scripts and
+   demanded every one have a GRID_DIR=/PROD_DIR= assignment -- the new
+   noise_robustness job doesn't call train_head.py/train_knn_rf.py/
+   train_supervised.py at all (no --out-dir whitelist to violate), but its
+   header comment MENTIONS train_head.py/train_knn_rf.py in prose
+   (explaining the missing --minimal-outputs flag), which was enough to
+   make the test's own glob+assert fail for the wrong reason. Fixed by
+   narrowing the test's parametrize list to only scripts that actually
+   INVOKE (`python scripts/train_head.py` etc., not just mention) one of
+   the three guarded training scripts -- a real scope fix to the test, not
+   a workaround (test_found_at_least_one_pbn_job_script still globs every
+   *_pbn.sh, unchanged). Full suite back to the stage-20 baseline: 354
+   passed, 40 skipped (same 2 pre-existing unrelated collection errors).
+
+g. classification_nested.ipynb: cells 63/64 (the two "pending v2 runs"
+   placeholder markdown cells) replaced with 12 cells (5 markdown + 7
+   code): Section 7 header + 7.1 (label-fraction curve, Linear probe/MLP1/
+   MLP2 + Supervised, reading _v2_long/_v2_means already loaded in Section
+   4 -- no reload) + 7.2 (supervision-gain-vs-fraction forest plot, same
+   slope/endpoint tests as the original, reusing _v2_sw_color/_v2_sw_marker
+   from cell 45) + 7.3 (f x sw Macro-F1 heatmap, 3 side-by-side panels) +
+   Section 8 header + load/feature-noise-figure/image-noise-figure (reads
+   outputs/noise_robustness_nested_pbn/{feature,image}_noise.csv once (e)
+   actually runs; prints "no data found" gracefully until then, same
+   pattern the original Section 8 used). 65 -> 75 cells. Applied via the
+   SAME readlines()-index-replace-writelines() technique as stage 19/20
+   (notebook is 16MB+, over Read/NotebookEdit's limit) -- every new cell's
+   source ast.parse()d before splicing, full JSON re-validated after.
+   NOT executed (nbconvert), per instruction -- Section 8's cells will
+   print "no data found" until (e) is actually submitted and merged.
+
 Next steps (not started)
 -------------------------
 - scripts/compare_pbn_selection.py's diff (stage 15: 41/50 selections
@@ -1342,9 +1438,14 @@ Next steps (not started)
 - The wd=1e-1 dominance pattern across almost every group/fold selection
   (see stage 9) might be worth a dedicated sensitivity check before
   reporting it as "the" selected hyperparameter in any writeup.
-- Section 7 (label-fraction/hyperparameter sweep) and Section 8 (noise
-  robustness) in classification_nested.ipynb are explicitly NOT ported
-  ("pending v2 runs") -- markdown-only placeholder cells, no code to run.
+- Section 7's variant B (backbone fixed at f=1, classifier-only fraction
+  sweep -- the original's Linear-probe curve, read from the legacy
+  finetuned_frac_cv5/) still has no nested job -- see stage 21(b). Cheap to
+  add (no BYOL retraining) but out of scope this round.
+- jobs/sbatch_noise_robustness_nested_pbn.sh (+ _merge.sh) have NOT been
+  submitted yet (DRY_RUN-verified only, stage 21) -- submit, then re-run
+  classification_nested.ipynb's Section 8 cells to get real figures instead
+  of "no data found".
 - claude/handover-nested-cv.md (this file) did not exist on disk before
   2026-12-06 — it was reconstructed from conversation history at the user's
   request. If a differently-detailed version existed elsewhere, reconcile.

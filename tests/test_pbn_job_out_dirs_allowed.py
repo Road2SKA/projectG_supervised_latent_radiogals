@@ -34,6 +34,17 @@ PBN_SCRIPTS = sorted(REPO_ROOT.joinpath("jobs").glob("*_pbn.sh"))
 # target.
 OUTPUT_ROOT_RE = re.compile(r'^(?:GRID_DIR|PROD_DIR)="\$\{PERSIST_DIR\}/outputs/([^/"]+)')
 
+# Only scripts that actually INVOKE one of the three guarded training
+# scripts are in scope for the GRID_DIR/PROD_DIR check below -- a *_pbn.sh
+# job that merely mentions train_head.py/etc. in a header comment (e.g.
+# explaining why --minimal-outputs doesn't apply to it) has no
+# ALLOWED_OUTPUT_SUBDIRS whitelist to violate in the first place.
+CALLS_GUARDED_SCRIPT_RE = re.compile(
+    r'python\s+scripts/(?:train_head|train_knn_rf|train_supervised)\.py')
+GUARDED_PBN_SCRIPTS = [
+    p for p in PBN_SCRIPTS if CALLS_GUARDED_SCRIPT_RE.search(p.read_text())
+]
+
 
 def _extract_output_roots(script_path):
     """Returns the set of top-level outputs/<subdir> names assigned to
@@ -61,7 +72,7 @@ def test_allowed_output_subdirs_identical_across_the_three_training_scripts():
     assert train_head.ALLOWED_OUTPUT_SUBDIRS == train_supervised.ALLOWED_OUTPUT_SUBDIRS
 
 
-@pytest.mark.parametrize("script_path", PBN_SCRIPTS, ids=lambda p: p.name)
+@pytest.mark.parametrize("script_path", GUARDED_PBN_SCRIPTS, ids=lambda p: p.name)
 def test_pbn_job_output_root_is_allowed(script_path):
     roots = _extract_output_roots(script_path)
     assert roots, (
