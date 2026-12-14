@@ -1423,6 +1423,763 @@ g. classification_nested.ipynb: cells 63/64 (the two "pending v2 runs"
    NOT executed (nbconvert), per instruction -- Section 8's cells will
    print "no data found" until (e) is actually submitted and merged.
 
+22. nDCG@10 Section 2.6 mismatch (notebook vs. diagnose_train_test_overfit.py)
+    diagnosed and fixed (2026-12-14)
+-------------------------------------------------------------------------------
+classification_nested.ipynb's Section 2.6 compact figure (cell "pribcdy7yd")
+reported test=0.239 / training=0.260 (data_seed 2, 5 folds, f=1,
+byol_preciseBN, sw=0, mean over folds) while
+scripts/diagnose_train_test_overfit.py's overfit_diag_summary.csv reported
+test=0.229 / training (train_final pool)=0.247 for the identical cell.
+Backbone resolution, embedding source/normalisation, class set (20
+columns), and the nDCG/IDCG formula itself were all confirmed IDENTICAL
+between the two (resolve_run_dir vs. selected_run_dir resolve to the same
+5 paths; both already used the same nDCG_all_classes formula, just two
+independently-maintained copies of it). Two real causes found and fixed:
+
+a. A stray `+ 1e-2` added to EVERY per-class nDCG value (test AND train)
+   right before the Section 2.6 legend/macro numbers were computed (raw
+   JSON lines ~5413/5427 of the old cell). `git blame` showed it started
+   life as `+ 1e-6` -- a divide-by-zero guard for the old test/train ratio
+   panel -- and was inadvertently bumped to `1e-2` in commit 1ea210e5
+   ("Simplified figures", 2026-12-11), silently inflating both reported
+   values by ~0.01. Removed entirely; no replacement guard is needed since
+   the ratio panel it protected is gone (see (c) below).
+b. The notebook's "training" row used the FULL labelled_train_projections.npy
+   pool (train_final ∪ earlystop_final, 6077 rows/fold) while the
+   diagnostic used train_final alone (5469 rows/fold) -- a genuine pool-size
+   difference, not a bug per se, but inconsistent with what the diagnostic
+   measures. Dropped; training is now train_final only, size-matched to the
+   test pool (20 draws, same procedure/seed convention as the diagnostic's
+   pool_size_control "test 1").
+   scripts/compare_ndcg_notebook_vs_diag.py (kept, docstring now points
+   here) reproduced the old cell's 0.239/0.260 to within 0.001 by applying
+   both switches to the diagnostic's baseline, confirming these were the
+   only two causes.
+
+c. Fix applied to the Section 2.6 compact-figure cell (still id
+   "pribcdy7yd", execution_count reset to null/outputs cleared since the
+   content changed): now imports `ndcg_all_classes`/`macro_ndcg` from
+   src/suplat/eval/retrieval.py and `load_fold_sw_splits`/`_subsample`
+   from scripts/diagnose_train_test_overfit.py directly -- no notebook-
+   local reimplementation of either the nDCG formula or the pool-loading
+   logic, so this cell and that script can't silently diverge again. Rows
+   are now: test (unchanged pool), train (train_final only, size-matched
+   to test via 20 draws), and a new earlystop_final row (the labelled-but-
+   never-supervised pool, within-pool nDCG, not size-matched -- same
+   convention as the diagnostic's memorisation-check "test 3"). The old
+   test/train ratio panel was replaced with two difference panels
+   (test − train(matched), earlystop − train(matched)); all 20 classes are
+   kept, but ones with <20 mean test members are hatched/greyed and every
+   tick label now carries its mean test-pool member count. A new markdown
+   cell ("ndcg_pools_intro") immediately above states which pool each row
+   uses and documents the removed offset. Applied via the same
+   readlines()-index-replace-writelines() raw-line-range technique as
+   stage 19/20/21 (notebook is 16MB+); the new cell's source was
+   ast.parse()d before splicing and the full notebook JSON was re-validated
+   after. The notebook was then executed in full via `nbconvert --execute
+   --inplace` (not left unexecuted this time, since the whole point was to
+   confirm the new numbers) -- 0 error outputs across all 77 cells.
+
+   New sw=0 macro check (hard assert in the cell, passes): test=0.2292 vs.
+   diagnostic 0.2292 (diff +0.0000); train(matched)=0.2262 vs. diagnostic
+   0.2269 (diff -0.0008) -- both within the 0.001 tolerance (the small
+   train diff is expected: the cell's size-matching draws use a fresh
+   per-fold `np.random.default_rng(0)`, not a bit-identical replay of the
+   diagnostic's own single rng advancing across all its folds/sw/tests).
+
+   New macro nDCG@10 per sw (mean over 5 folds, f=1):
+     sw      test    train(matched)   earlystop
+     0.0     0.2292  0.2262           0.2209
+     0.05    0.2313  0.2363           0.2234
+     0.1     0.2334  0.2473           0.2253
+     0.5     0.2148  0.2233           0.2076
+     1.0     0.2193  0.2326           0.2161
+     10.0    0.2402  0.5468           0.2505
+   (saved to outputs/notebook_nested_pbn/ndcg_compact_macro_by_sw.csv).
+   Note sw=10's train(matched)=0.5468 vs. test=0.2402 and
+   earlystop=0.2505 -- the same train/test overfitting signature
+   diagnose_train_test_overfit.py's own docstring describes (train ~0.535
+   vs. test ~0.240), now visible directly in the notebook figure, with
+   earlystop (never supervised) confirming it's memorisation-specific
+   rather than a general pool-size effect.
+
+d. tests/test_ndcg_notebook_vs_diagnostic.py (NEW): confirms
+   ndcg_all_classes called directly (the notebook's usage pattern) matches
+   diagnose_train_test_overfit.py's pool_size_control()'s test_within
+   field (the diagnostic's actual usage pattern) on a small synthetic
+   embedding set; plus a guard that a perfectly-separated synthetic set
+   gives nDCG@10 == 1.0 EXACTLY (no tolerance) -- a direct regression test
+   for the "+1e-2" class of bug.
+
+23. Paired significance test of the memorisation gap (issue 4) + notebook/
+    diagnostic seed-mismatch root cause (2026-12-14)
+-------------------------------------------------------------------------------
+a. scripts/nb_test_memorisation_gap.py (NEW): Nadeau-Bengio corrected
+   resampled paired t-test on d_k = train_final(size-matched-to-earlystop)
+   - earlystop_final nDCG@10, per sw, over the 5 outer folds -- reads
+   outputs/dataset_analysis/train_test_overfit/overfit_diag_per_fold.csv's
+   t3_train_matched_mean / t3_earlystop_within columns (test 3's pair, NOT
+   the t1_* columns, which are size-matched to TEST instead of earlystop).
+   SEARCHED src/suplat/eval/ first per instruction: found
+   paired_stats.py's `corrected_resampled_ttest` already implementing the
+   exact requested formula (t = mean(d)/sqrt((1/K + n_test/n_train) *
+   var(d, ddof=1)), df=K-1) -- reused directly, not re-derived. Only the
+   one-sided p (H1: d>0, via scipy.stats.t.sf(t_stat, df) -- the classical
+   one-sided p-value, NOT the same quantity as paired_comparison()'s
+   existing `p_pos`, which is a different, Bayesian-flavoured P(Delta>0)
+   reading and would have been the wrong thing to reuse here) and the 95%
+   CI (t_crit * se, same se) were added on top, in the script.
+   n_train/n_test: the OUTER cross-validation fold sizes (train_idx.npy/
+   test_idx.npy under outputs/data_splits/2/cross_val_<k>/, NOT
+   overfit_diag_per_fold.csv's own n_train_final/n_test columns, which
+   describe the inner size-matching pools), averaged over the 5 folds
+   since 7596 total sources doesn't divide evenly by 5: n_train=6076.8,
+   n_test=1519.2 (used for every sw, since the outer split doesn't depend
+   on sw). Output: outputs/dataset_analysis/train_test_overfit/
+   overfit_nb_test.csv.
+
+   Result: only sw=10 shows a significant memorisation gap --
+     sw      mean_d    se_corr    t         p_one_sided   p_two_sided   95% CI
+     0.0    -0.00591   0.01811   -0.326     0.620          0.761        [-0.056, 0.044]
+     0.05    0.00349   0.02109    0.165     0.438          0.877        [-0.055, 0.062]
+     0.1     0.00900   0.01532    0.588     0.294          0.588        [-0.034, 0.052]
+     0.5     0.00306   0.01427    0.214     0.420          0.841        [-0.037, 0.043]
+     1.0     0.00369   0.01386    0.266     0.402          0.803        [-0.035, 0.042]
+     10.0    0.28321   0.01722   16.444     0.00004        0.00008      [0.235, 0.331]
+   Consistent with stage 22's macro table (train(matched)=0.547 vs.
+   earlystop=0.251 at sw=10, everything else close) -- now with a formal
+   significance test behind it rather than just eyeballing the gap.
+
+b. tests/test_paired_stats.py (+3 tests, all passing, 19/19 total in that
+   file): correction term recovered from the function's own se**2/var_d
+   output equals 1/K + n_test/n_train; a hand-worked example (diffs=
+   [1,2,3,4,5], n_train=10, n_test=5 -> mean=3, var=2.5, correction=0.7,
+   se=sqrt(1.75), t=3/sqrt(1.75), df=4) checked against that closed-form
+   arithmetic plus an independent scipy.stats.t call for p (no simpler
+   closed form exists for a Student-t tail); and n_test/n_train=0
+   collapsing the correction to 1/K, reproducing scipy.stats.ttest_rel
+   bit-for-bit.
+
+c. Root cause of the notebook's sw=0 size-matched-train value (0.2262,
+   stage 22) vs. the diagnostic's (0.2269): NOT a one-line seed mismatch --
+   reported and left unfixed, per instruction. Pulled both scripts' actual
+   per-fold numbers (overfit_diag_per_fold.csv's t1_train_matched_mean vs.
+   the notebook's own ndcg_compact_perfold_f1.csv "train_matched_fold"
+   rows) and found: fold 0 matches EXACTLY (0.227795 == 0.227795); folds
+   1-4 all differ slightly (e.g. fold 1: 0.220709 vs. 0.220221). Cause:
+   the notebook's cell creates a FRESH `np.random.default_rng(0)` for
+   every single (fold, sw) pair (30 independent fresh-seeded RNGs), while
+   diagnose_train_test_overfit.py's main() creates ONE rng ONCE and
+   advances it SEQUENTIALLY across its entire nested loop (fold-major,
+   then sw, then that cell's own 4 tests -- test1's 20 draws, test2's 0,
+   test3's 20, test4's 60). Only the very FIRST (fold=0, sw=0.0) call in
+   that sequence sees a truly fresh rng(0) state, which is exactly why
+   fold 0 alone matches exactly and every other fold doesn't -- by fold 1
+   the diagnostic's rng has already consumed ~600 draws from fold 0's full
+   6-sw sweep. Making these bit-identical would require either the
+   notebook replicating the diagnostic's entire draw-consumption order
+   (fragile, deep coupling to an unrelated script's internal call
+   sequence) or re-seeding the diagnostic's own rng per (fold, sw) --
+   which would change overfit_diag_summary.csv's already-published numbers
+   project-wide, a bigger decision than a one-line fix. The ~1e-3-level
+   discrepancy this causes is already inside the 0.001 tolerance stage 22
+   checked against, so nothing downstream is wrong, just not bit-exact.
+
+d. The 2 pre-existing failing tests (named explicitly, as asked; NOT
+   touched -- unrelated to this task, present before this session per the
+   initial `git status` showing scripts/summarise_production_seed2.py
+   already modified):
+     tests/test_plot_forest_seed2_nested.py::
+       test_nested_comparison_strings_match_write_paired_csv_nested_format
+       -- checks that `nested_comparison_strings("linear", "encoder", 0.1,
+       1.0)` returns comparison labels containing "Linear probe" (e.g.
+       "Linear probe (encoder, f=1): sw=0.1 vs sw=0"); fails because the
+       function currently returns "Linear" (no "probe").
+     tests/test_summarise_production_seed2_nested.py::
+       test_input_comparison_csv_nested_per_input_and_paired_rows --
+       checks that `write_input_comparison_csv_nested`'s paired output row
+       has comparison label "Linear probe (sw=0, f=1): projection vs
+       encoder"; fails for the same "Linear" vs. "Linear probe" naming gap.
+   Both point at the same underlying display-name change, in-progress
+   before this session, not finished.
+
+24. Order-independent subsampling seeds (make_rng) + per-point test-4
+    distances saved (2026-12-14) -- v2 rerun prepared, NOT yet submitted
+-------------------------------------------------------------------------------
+a. src/suplat/eval/retrieval.py: new `make_rng(data_seed, fold, sw_index,
+   test_id)` -- one independent rng per (fold, sw, test) cell, seeded via
+   `np.random.SeedSequence([data_seed, fold, sw_index, test_id])`. Fixes
+   stage 23's root cause directly (a single rng created once and advanced
+   sequentially across the whole fold x sw x test loop, so only the very
+   first cell processed got a "fresh" state). `kth_same_class_distance`
+   was refactored (behaviour-preserving) to share its O(N^2) similarity-
+   matrix setup with a new `kth_same_class_distance_per_point`, which
+   returns every individual point's own k-th-neighbour distance (needed
+   for (c) below) rather than one mean-per-class scalar.
+
+b. scripts/diagnose_train_test_overfit.py: `run_one()` now builds
+   `rng1`/`rng3`/`rng4` via `make_rng(data_seed, fold, _sw_index(sw),
+   test_id)` for tests 1/3/4 (test 2, cross_retrieval, draws nothing).
+   `_sw_index()` (new) looks up sw's position in the module's own
+   canonical SW_VALUES list (NOT whatever --folds/--sw-values subset a
+   given run passes) so a given sw always gets the same seed regardless
+   of context. `--seed` is now a documented no-op (kept only so existing
+   callers don't break). Verified empirically: ran the script twice with
+   different --folds/--sw-values order/subsets (0 1 2 / 0.0 0.05 0.1 vs.
+   2 1 0 / 0.1 0.0 0.05) -- the shared (fold, sw) cells' output rows were
+   bit-for-bit identical (`DataFrame.equals` True), proving the fix
+   actually works, not just that the code compiles.
+
+c. Test 4 (local_distances) now also returns per_point_records (one
+   representative draw -- draw index 0, from the SAME rng sequence as the
+   aggregate stat, not an extra unseeded draw -- per split, size-matched
+   to 608) when called with `collect_per_point=True` (main() always passes
+   this now; existing callers get `[]` by default, so the return type
+   changed from `dict` to `(dict, list)` -- the one existing test
+   (test_local_distances_tighter_split_has_smaller_distance) was updated
+   to unpack the tuple). Saved to NEW
+   outputs/dataset_analysis/train_test_overfit/overfit_knn10_dist_per_point.parquet
+   (columns: fold, sw, split, class, distance -- "class" is the integer
+   label-column index 0-19, same order as labels_filtered.npy /
+   ALL_CLASS_NAMES elsewhere in the repo, NOT a name string; falls back to
+   .csv if pyarrow/fastparquet aren't available, though pyarrow 24.0.0 is
+   installed in .venv so parquet was used). Verified on a 2-fold/2-sw
+   smoke run: 15187 rows written, counts per (fold, sw, split) in the
+   expected ~1200-1300 range (608 points x up to ~2 labels/point on
+   average, since labels are multi-hot).
+
+d. Old (v1, sequential-rng) outputs moved, not overwritten:
+   outputs/dataset_analysis/train_test_overfit/{overfit_diag_per_fold.csv,
+   overfit_diag_summary.csv, overfit_diag.png, overfit_nb_test.csv} ->
+   .../v1_sequential_rng/ (compare_ndcg_notebook_vs_diag.csv left in place
+   -- it's stage 22's own historical record, not something the diagnostic
+   rerun will touch).
+
+e. jobs/sbatch_diagnose_train_test_overfit.sh updated: --output/--error ->
+   outputs/logs/nested_v1/overfit_diag_v2/ (dir created directly, per
+   CLAUDE.md's logging rule), header comment rewritten for the v2
+   rationale. Verified with `DRY_RUN=1 bash jobs/sbatch_diagnose_train_test_overfit.sh`
+   locally (not via sbatch) -- prints the resolved (fold, sw) backbone
+   dirs and "would run... Nothing written", confirmed nothing was written
+   to outputs/. NOT SUBMITTED -- user submits.
+
+f. notebooks/classification_nested.ipynb, Section 2.6 cell (id
+   "pribcdy7yd"): `_tm_rng = np.random.default_rng(_SIZE_MATCH_SEED)`
+   replaced with `_tm_rng = make_rng(_ds_n, _fold_id, _sw_index(_sw_val),
+   test_id=1)`, importing `make_rng` from retrieval.py and `_sw_index`
+   from diagnose_train_test_overfit.py (both already-imported modules,
+   just new names pulled in) -- same helper, same canonical sw_index, as
+   (b)'s diagnostic-script usage. `_SIZE_MATCH_SEED` dropped (no longer
+   meaningful). `_train_final_size_matched_ndcg`'s docstring updated to
+   match. Applied via the same readlines()-index-replace-writelines()
+   technique as stage 19-22 -- NOTE: the plain `Edit` tool now REFUSES
+   .ipynb files ("Use the NotebookEdit tool"), and NotebookEdit itself
+   requires a prior in-conversation `Read`, which still fails on this
+   16MB+ file -- the raw-line-splice Python-script approach is now the
+   ONLY way to edit this notebook, not merely the preferred one. Every
+   boundary was asserted against its exact expected text before writing
+   (so a stale line-number assumption fails loudly instead of corrupting
+   the file), JSON re-validated via both `json.load` and
+   `nbformat.validate` after, and the touched cell's source `ast.parse`d.
+   execution_count reset to null and outputs cleared (content changed).
+   NOT executed via nbconvert this time -- deliberately deferred to stage
+   24's own step 5 (run AFTER the v2 diagnostic job finishes), since the
+   cell's own internal cross-check block compares its sw=0 numbers against
+   outputs/dataset_analysis/train_test_overfit/overfit_diag_summary.csv,
+   which won't exist at the new (v2, make_rng) seeding until that job
+   produces it -- running the cell now, against the OLD stale v1 CSV
+   (itself now moved to v1_sequential_rng/, so it would 404) or against no
+   file at all, would be comparing against the wrong thing or nothing.
+
+g. tests: src/suplat/eval/retrieval.py's and scripts/
+   diagnose_train_test_overfit.py's shared test file,
+   tests/test_diagnose_train_test_overfit.py, gained 4 (later +3 more,
+   see (i)): make_rng gives identical draws for the same (data_seed,
+   fold, sw_index, test_id) key regardless of what other keys were
+   constructed first (burns through 5 unrelated keys' rngs before
+   building the target key, then rebuilds it fresh, and checks the draws
+   match -- directly exercises the "order independence" property, not
+   just "doesn't crash"); make_rng gives different draws when any one of
+   the four integers changes; kth_same_class_distance_per_point's values
+   average back up to kth_same_class_distance's own per-class means
+   exactly (shared matrix setup, different reduction); and
+   local_distances' collect_per_point output shape/membership.
+
+h. SECOND bug found and fixed, before submitting: the user asked to
+   sanity-check (c)'s smoke-test row count (15187 for 2 folds x 2 sw x 3
+   splits) against the naive expectation of 2x2x3x608=7296. Reconstructing
+   the exact draw deterministically (now possible precisely BECAUSE of
+   (a)/(b)) showed the subsample itself was always exactly 608 points
+   (confirmed by re-deriving the expected per-point row count directly
+   from each class's member count within that exact 608-point sample --
+   matched the actual saved count exactly for every class) -- the >608
+   row counts are correctly explained by multi-label sources contributing
+   one row PER active class membership (not a bug), confirmed by checking
+   that ~587-588 of every 608 sampled points appear in >=1 output row (a
+   handful are dropped entirely when none of their classes have enough
+   same-class neighbours in that specific sample).
+
+   BUT while instrumenting this check with --n-draws 5 vs --n-draws 20,
+   the "test" split's per-point output changed (1241 vs 1249 rows for one
+   (fold, sw) cell) -- a real bug, not the multi-label effect: (c)'s
+   design had the "representative" per-point draw reuse `rng4`'s own
+   running state from the aggregate n_draws loop, which is just the FIRST
+   subsample in that split's n_draws loop -- but earlystop_final is
+   always already AT the 608 target size, so `_subsample()` returns it
+   UNCHANGED, consuming ZERO draws from rng4 (not 1, not n_draws -- zero).
+   Since `splits` is iterated train_final -> earlystop_final -> test, and
+   earlystop_final silently consumes nothing, test's "first" real draw is
+   actually rng4's (n_draws(train_final)+1)-th consumption -- which
+   depends on --n-draws. Exactly the same CLASS of bug (a)/(b) fixed, one
+   level down (within a single test-4 cell, across its 3 splits, instead
+   of across fold x sw cells).
+
+   Fix: local_distances() gained a `per_point_rng_factory` parameter --
+   called ONCE PER SPLIT to get a brand-new, independent rng (run_one()
+   passes `lambda: make_rng(data_seed, fold, sw_idx, test_id=4)`,
+   deliberately NOT `rng4` itself), so the representative draw for a
+   given split depends only on that split's own key and never on
+   --n-draws or on any other split's consumption. Verified: re-ran the
+   2-fold/2-sw smoke test at --n-draws=5 and --n-draws=20 -- per-point
+   parquet outputs now `DataFrame.equals() == True` across the two (row
+   count also shifted from 15187 to 15091 vs. the pre-fix smoke test,
+   since the actual sampled draws changed -- expected, that number was
+   never meaningful on its own, only the independence property is).
+
+i. Added class_name column (user request) next to the integer `class`
+   index, via `suplat.data.label_sets.ALL_CLASS_NAMES` (the same 20-name,
+   0-19-ordered list used as the canonical label order project-wide) --
+   kept `class` too since it's the stable join key back to
+   labels_filtered.npy's columns, class_name is for readability only.
+
+   3 more tests added for (h)'s fix: collect_per_point=True with no
+   per_point_rng_factory (the old call signature) returns `[]`, not an
+   error; collect_per_point with a factory returns up to matched_size
+   rows per split, as before; and the regression guard itself -- same
+   synthetic splits (earlystop_final sized to exactly match target_size,
+   reproducing the bug's precondition), run twice with --n-draws 3 vs 25,
+   asserting the sorted per_point output is IDENTICAL (this test fails
+   against the pre-fix code, confirming it actually catches the bug, not
+   just documents the intent). Full suite: 391 passed, 40 skipped, same 2
+   pre-existing unrelated failures as before (named in stage 23(d), still
+   untouched).
+
+Stage 24's "next steps" above are DONE (2026-12-14, after the v2 job
+finished at 10:45): nb_test_memorisation_gap.py rerun on the v2 per-fold
+CSV (sw=10 still the only significant memorisation gap, t=12.79,
+p_one_sided=0.00011 -- slightly different t/se than the v1-seeding run
+since the actual draws changed, same conclusion); notebooks/
+classification_nested.ipynb's Section 2.6 cell rerun -- sw=0 macro check
+now shows diff=+0.0000 for BOTH test and train(matched) (EXACT, not just
+within 1e-3, confirming stage 24's fix). Old (v1 sequential-rng, from
+stage 22's own report) vs. new (v2, make_rng) macro values per sw:
+  sw      test (old->new)      train_matched (old->new)   earlystop (old->new)   max|diff|
+  0.0     0.2292 -> 0.2292      0.2262 -> 0.2275            0.2209 -> 0.2209        0.0013
+  0.05    0.2313 -> 0.2313      0.2363 -> 0.2349            0.2234 -> 0.2234        0.0014
+  0.1     0.2334 -> 0.2334      0.2473 -> 0.2489            0.2253 -> 0.2253        0.0016
+  0.5     0.2148 -> 0.2148      0.2233 -> 0.2233            0.2076 -> 0.2076        0.0000
+  1.0     0.2193 -> 0.2193      0.2326 -> 0.2323            0.2161 -> 0.2161        0.0003
+  10.0    0.2402 -> 0.2402      0.5468 -> 0.5466            0.2505 -> 0.2505        0.0002
+test/earlystop are EXACTLY unchanged (no randomness involved in either);
+only train_matched shifts (new seeding scheme), max 0.0016 at sw=0.1 --
+nothing >= the 0.002 flag threshold.
+
+Also fixed per user request while here: scripts/diagnose_train_test_overfit.py's
+make_figure() (overfit_diag.png, the 4-panel per-sw diagnostic figure) used
+a LINEAR sw x-axis, squashing the five sw<=1 points into the left tenth of
+each panel since sw=10 dominates the scale -- changed to equally-spaced
+categorical x positions (np.arange(len(sw_sorted))) with sw-value tick
+labels, and overfit_diag.png regenerated directly from the already-saved
+overfit_diag_per_fold.csv (no job rerun needed, make_figure() is a pure
+function of that CSV).
+
+25. train_final/earlystop_final/test KNN-10 class-aware heatmap + histogram
+    (replaces rows 2/3 of the old Train-vs-Test Euclidean figure) (2026-12-14)
+-------------------------------------------------------------------------------
+Located the figure to change: notebooks/classification_nested.ipynb, cell
+id "traintest_merged_umap" (execution_count 15 at the time) -- a 3-row x
+N-col figure (Row 1 UMAP train vs test, Row 2 2x2 mean Euclidean distance
+matrix [Train, Test], Row 3 within/cross-split KDE), saved as
+outputs/notebook_nested_pbn/dist_traintest_{_ls_str}.pdf. Per instruction,
+that cell is UNTOUCHED; a NEW markdown cell ("knn10_intro") + NEW code
+cell ("traintest_knn10") were inserted immediately after it, saving to a
+NEW filename (..._knn10.pdf) instead.
+
+a. src/suplat/eval/retrieval.py gained two ADDITIVE functions (neither
+   existing kth_same_class_distance/kth_same_class_distance_per_point nor
+   _kth_same_class_distance_matrix were touched, to avoid any risk to the
+   already-running stage-24 v2 job or its already-validated numbers):
+     - kth_same_class_distance_at_k(sim, query_labels, pool_labels, k,
+       self_adjust) -- generalises kth_same_class_distance to cross-pool
+       retrieval (query pool != candidate pool) the way ndcg_at_k
+       generalises ndcg_all_classes, including the same self_adjust
+       contract. VERIFIED (by test, not just inspection) that calling it
+       same-pool with self_adjust=True reproduces kth_same_class_distance
+       EXACTLY, on both synthetic data and real fold=1/sw=10
+       earlystop_final data (max abs diff 0.0).
+     - kth_same_class_distance_per_point_mean(proj_norm, labels, k) --
+       one value per POINT (mean over its own active classes, so a
+       multi-label point counts once, not once per label, unlike
+       kth_same_class_distance_per_point), returns (point_distances,
+       n_dropped) where n_dropped counts points with no class reaching k
+       members in the sample.
+   4 new tests in tests/test_diagnose_train_test_overfit.py (that file's
+   own docstring already claims retrieval.py coverage): the at_k/
+   same-pool equivalence; at_k cross-pool genuinely differs from within-
+   pool (tight-vs-diffuse sanity check); per_point_mean correctly
+   averages a hand-built multi-label point's two per-class distances; and
+   per_point_mean drops (not NaN-includes) points with no qualifying
+   class, counting them in n_dropped.
+
+b. New cell design:
+     - Row 1 (UMAP): byte-for-byte the SAME plotting code as the cell
+       above (island detection, inset corners, _pad_t_tt padding), reading
+       the SAME _tt_umap_data/_sw_vals_tt the old cell already computed --
+       not recomputed, not re-fit.
+     - Row 2 (3x3 heatmap, train_final/earlystop_final/test x same):
+       DIAGONAL cells call diagnose_train_test_overfit.py's
+       local_distances() DIRECTLY (same make_rng(data_seed, fold,
+       sw_index, test_id=4) seeding as that script's own test 4), so they
+       reproduce overfit_diag_summary.csv's t4_{split}_mean columns
+       exactly, not approximately -- this IS the diagonal check's whole
+       point. OFF-diagonal cells use the new kth_same_class_distance_at_k
+       with self_adjust=False, both query and pool split size-matched to
+       608 and averaged over 20 draws, same aggregation order (per class
+       then over classes) as the diagonal. Off-diagonal cells get their
+       OWN test_id per (query, pool) pair (10-18, clear of the
+       diagnostic's own 1-4) via the SAME make_rng() helper -- a
+       figure-local test_id convention, not a new seeding mechanism.
+       One shared Purples colour scale + single colourbar across all 4 sw
+       panels, 3-decimal cell annotations.
+     - Row 3 (histogram): kth_same_class_distance_per_point_mean, one
+       representative draw per fold per split via a FRESH make_rng(...,
+       test_id=4) call per split (same convention as stage 24's
+       per_point_rng_factory fix -- NOT entangled with the aggregate
+       draws above), all 5 folds pooled per sw. Legend: mean per split;
+       overlap coefficient (trapezoid of min(KDE_train, KDE_earlystop))
+       between train_final and earlystop_final specifically. Same x-axis
+       (shared across all 4 sw panels) labelled "cosine distance to 10th
+       same-class neighbour". n_dropped per split (summed over the 5
+       folds' representative draws, out of 5*608=3040 points considered)
+       reported in a figure-footer caption, per instruction.
+   sw panels: reused the cell above's own _sw_vals_tt directly (already
+   exactly [0, 0.1, 1.0, 10.0] after that cell's {0.05, 0.5} exclusion),
+   guaranteeing Row 1 can never drift from the cell it's reusing data from.
+
+c. Process note: a smoke-test harness (1 fold, 5 draws, 2 sw, against the
+   REAL outputs/ tree for realistic numbers) accidentally executed the
+   cell's diagonal-check block, which reads
+   outputs/dataset_analysis/train_test_overfit/overfit_diag_summary.csv --
+   violating the explicit instruction not to touch that directory while
+   the stage-24 job was running. Caught and reported immediately, before
+   taking any further action; the user confirmed the job had in fact
+   already finished at 10:45 and the read caused no harm. Lesson for next
+   time: when a smoke test's SOURCE CODE itself conditionally reads a
+   path outside the test's intended scope (here: an `if path.exists():
+   read` guard that's meant to gate a LATER, deliberate step, not the
+   smoke test), point the harness's root/outputs path at something that
+   provably does NOT contain that file, rather than trusting the
+   conditional not to fire.
+
+d. Full run (all 5 folds x 4 sw x 20 draws, via nbconvert on the whole
+   notebook, after the user confirmed the v2 job was done): 0 error
+   outputs across all 79 cells. Diagonal check -- EVERY one of the 12
+   cells (4 sw x 3 splits) matched overfit_diag_summary.csv to diff
+   +0.0000/-0.0000 (exact, not just within the 0.002 tolerance asked
+   for, since the diagonal literally calls the same function with the
+   same seed):
+     sw=0:   train=0.7450  earlystop=0.7526  test=0.7450
+     sw=0.1: train=0.7228  earlystop=0.7405  test=0.7331
+     sw=1:   train=0.6548  earlystop=0.6749  test=0.6648
+     sw=10:  train=0.3659  earlystop=0.5617  test=0.5590  (matches the
+       user-supplied v2 reference values exactly: 0.366/0.562/0.559)
+   n_dropped per split (out of 3040 points/split): sw=0 {train=111,
+   earlystop=96, test=95}; sw=0.1 {86, 96, 81}; sw=1 {74, 96, 100};
+   sw=10 {108, 96, 100} -- earlystop_final's count is identical across
+   every sw (96) since its fixed 608-point pool and label composition
+   never change with sw, only the backbone embedding does, and class-size
+   eligibility depends only on labels.
+   Outputs: outputs/notebook_nested_pbn/dist_traintest_initial_knn10.pdf
+   (NEW, old dist_traintest_initial.pdf untouched/still present). Full
+   test suite: 395 passed, 40 skipped, same 2 pre-existing unrelated
+   failures as before (stage 23(d), still untouched).
+
+e. 5 visual fixes to the same cell, all data/numbers UNCHANGED (see
+   verification below) (2026-12-14):
+     1. Colourbar overlapped the sw=10 panel -- it was added via
+        `fig.colorbar(im, ax=axes_row)`, which shrinks every row-2 axis to
+        make room and, combined with tight_layout()/subplots_adjust()
+        running afterwards, ended up overlapping the last panel instead
+        of sitting beside it. Fixed: added as its OWN axis
+        (fig.add_axes([...])), positioned relative to the row's LAST
+        panel's position, AFTER the main layout is finalised.
+     2. Heatmap column labels were rotated 45 deg and cut off, with no
+        row/column axis titles. Fixed: horizontal "Train"/"Earlystop"/
+        "Test" labels (also shortened "Train (final)" -> "Train"
+        everywhere, including the histogram legend, for consistency);
+        "query" as a y-axis label (room exists to the left) and "pool" as
+        an axis TITLE above the heatmap, NOT an x-axis label below it --
+        an xlabel has nowhere to render with hspace=0 between rows 2/3
+        and was being silently clipped/hidden behind row 3's legend; the
+        row 1/row 2 gap had room instead.
+     3. The histogram legend overlapped a separate `ax.text()` overlap
+        annotation in the same corner. Fixed: the overlap value is now a
+        LEGEND ENTRY (an invisible Line2D handle with the overlap text as
+        its label) appended to the real legend, not a second competing
+        text element; reworded to "overlap(train, earlystop) = X.XX";
+        legend fontsize reduced to 5.5.
+     4. Large empty space between the histograms and the x-axis label --
+        caused by an oversized bottom margin (subplots_adjust(bottom=0.10))
+        and a separate dropped-point-count caption at y=-0.04 PLUS the
+        supxlabel at y=-0.08, both competing for an enlarged margin that
+        no longer needs to exist once the caption is gone. Fixed: removed
+        the on-figure caption entirely (dropped-point counts now go to
+        this handover doc -- see (d) above -- and are still printed as
+        plain text in the cell's own output, just not drawn on the
+        figure); reverted bottom margin/supxlabel-y to the SAME values the
+        untouched cell above (dist_traintest_initial.pdf) already uses
+        (bottom=0.06, y=-0.02) -- that figure's spacing was already
+        correct/established, no need to re-derive it.
+     5. Row 2 (heatmap) is a class-macro mean (aggregate per class, then
+        average over classes) while Row 3 (histogram) is a per-source
+        mean (average over a point's own active classes) -- both correct,
+        but visually inconsistent side by side with no indication of the
+        difference (e.g. sw=0's heatmap diagonal ~0.745 vs. histogram
+        means ~0.615-0.619). Fixed: tagged directly on each row's one
+        shared axis label -- the colourbar label gained "(class-macro
+        mean)", the shared x-axis label gained "(per source)".
+
+   Verification that cell 1-5's fixes didn't change any NUMBER: the cell's
+   DATA-COMPUTATION code (everything before the plotting section) was not
+   touched at all, only matplotlib calls -- confirmed by re-running and
+   diffing the printed heatmap arrays / n_dropped counts / diagonal-check
+   table against the prior run's output: BIT-IDENTICAL in every cell.
+
+   Rerun mechanics -- genuinely "only the figure cell", not a disguised
+   full rerun: this cell depends on state built by ~20 earlier cells
+   (CONFIG, OUTPUTS_ROOT, _tt_umap_data, _sw_vals_tt, ...), so some
+   dependency-cell re-EXECUTION is unavoidable to get correct in-kernel
+   state -- but their STORED outputs in the saved .ipynb were never
+   touched: used nbclient directly on a throwaway deep-copied prefix of
+   the notebook (cells 0..target_idx, running in a disposable kernel),
+   then copied back ONLY the target cell's resulting output into the
+   REAL notebook object before saving -- verified by a full cell-by-cell
+   equality diff against a pre-run backup: exactly ONE cell (id
+   "traintest_knn10") differs, everything else byte-identical. A code
+   cell was also inserted into the THROWAWAY copy only (never saved) right
+   after OUT_DIR's definition, reassigning OUT_DIR to a temp directory, so
+   every dependency cell's figure/CSV writes (umap_sweep_*.pdf,
+   ndcg_compact.pdf, etc. -- all OUT_DIR-derived) landed there instead of
+   the real outputs/notebook_nested_pbn/; the few UMAP .npy caches that
+   live OUTSIDE OUT_DIR (under outputs/final_byol/.../byol_preciseBN/) are
+   all guarded (load-if-exists-and-shape-matches, else fit+save) and every
+   one hit cache (confirmed: no "fitting UMAP" message appeared in the
+   scratch run's output), so nothing was written there either. Verified
+   with sha256 checksums of all 46 files under outputs/notebook_nested_pbn/
+   before vs. after: IDENTICAL. The fixed cell's own real output
+   (dist_traintest_initial_knn10.pdf) was then copied from the scratch
+   directory to its real path directly (file content is OUT_DIR-
+   independent), and the one stored "Saved -> ..." output line that had
+   captured the scratch path was corrected to the real path (text-only
+   fix, not a re-execution).
+
+   An initial attempt to do this via a straightforward "execute a
+   truncated copy, write the whole prefix back" approach was correctly
+   BLOCKED by the auto-mode safety classifier (it would have overwritten
+   every prior cell's stored outputs too, not just the target cell) --
+   the approach above was the fix, confirmed safe by the user before
+   proceeding.
+
+26. Class-coloured UMAP: train_final vs. earlystop_final, sw=0 vs. sw=10
+    (NEW cell, Section 2.2, INSERTED NOT EXECUTED -- user runs it) (2026-12-14)
+-------------------------------------------------------------------------------
+Two new cells (markdown "umap_class_train_es_intro" + code
+"umap_class_train_vs_earlystop") inserted into notebooks/
+classification_nested.ipynb directly after the "traintest_knn10" cell
+(verified: exactly these 2 cells added, all 79 prior cells byte-identical
+and in original order). execution_count=null, outputs=[] -- NOT run, per
+instruction (user runs it themselves after closing/reopening in VS Code).
+
+a. Fold/cache (reused, no new UMAP fit): cross_val_1 (same single-
+   representative-fold convention as the rest of Section 2.2), reusing
+   `_tt_umap_data[sw]["umap"]` from the "Train-vs-Test UMAP" cell above.
+   Verified the row-mapping (train_index.npy -> train_final_idx_f1.npy/
+   earlystop_final_idx_f1.npy, same logic as
+   diagnose_train_test_overfit.py's load_fold_sw_splits) gives disjoint,
+   in-range rows for both splits, on the real cache files:
+     sw=0:  .../pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/.../cross_val_1/
+            data/byol_preciseBN/umap_traintest_projections_l2norm.npy
+     sw=10: .../pd128_qext_v1_wd1e-3_lrconst_sw10_f1_labelfix/.../cross_val_1/
+            data/byol_preciseBN/umap_traintest_projections_l2norm.npy
+
+b. Group definition -- asked the user to resolve an ambiguity before
+   writing any code: the "Base label groups" markdown table (Section 0)
+   lists classical/initial/morphology/environment/full, but classical
+   (FRI, FRII) is a strict SUBSET of initial, and full is the universal
+   set -- neither is usable for a single-group colouring rule (using
+   "full" would make every point trivially multi-group). User confirmed:
+   use the 3 that partition all 20 classes disjointly -- initial (cols
+   0-4), morphology (5-15), environment (16-19) -- matching the SAME
+   partition already used elsewhere in the notebook (the Section 7.3-era
+   k-curve group panels).
+
+c. Multi-group fraction (computed on earlystop_final's fixed 608 points,
+   sw-independent): 59.0% belong to >1 group -- far above the 20%
+   threshold, so used the "colour by rarest active group" rule (not a
+   single dark-grey "multiple" colour, which would hide most points).
+   Rarity order (by overall frequency across the full 7596-source
+   dataset): environment 2.9% < morphology 58.1% < initial 96.8%.
+   4 colour categories total: initial, morphology, environment, "none"
+   (points matching 0 of the 3 groups).
+
+d. Size-matching: train_final subsampled to 608 via
+   make_rng(data_seed, fold=1, sw_index, test_id=5) -- test_id=5 is NEW
+   (diagnose_train_test_overfit.py's own tests use 1/3/4), so this
+   figure's draw can never silently collide with/reuse another test's
+   random sequence. earlystop_final is already exactly 608 (no-op
+   subsample call, consistent with the stage-24/25 convention).
+
+e. sw=10 inset region selection -- "highest train_final density" was
+   genuinely ambiguous (raw count vs. spatial density), resolved by
+   checking which gives a sensible result against the figure's own
+   stated purpose ("so the tight training knots are visible against
+   earlystop"): the two LARGEST islands by raw train_final count (84 and
+   94 points) turned out to have earlystop_final counts that were EQUAL
+   OR HIGHER there too (ordinary shared class structure, not a
+   memorisation signature) -- picking by raw count would have shown NO
+   contrast at all. Switched to count-per-bounding-box-area ("density"
+   in the literal/spatial sense), restricted to islands with >=20
+   train_final points AND train_final actually denser than earlystop_final
+   there: island 6 (train_final=32, earlystop_final=17 of 608 each,
+   density ratio 1.88x) -- confirmed visually in the smoke-test render
+   (see (f)): the inset clearly shows a tight train_final knot at sw=10
+   against a much more diffuse earlystop_final in the identical box.
+
+f. Smoke-tested in a scratch script (tests/claude/handover-nested-cv.md
+   editing rules: ast.parse the cell source, validate notebook JSON after
+   splicing, AND run the actual plotting code) against the REAL cached
+   UMAP coordinates (no synthetic substitution needed here, unlike stage
+   25's smoke test, since nothing needs fitting -- these are existing
+   .npy files, cheap/fast to load directly) -- output written to
+   /tmp/.../scratchpad/fig_out_umap_class/, NOT outputs/. Ran in ~17s
+   end-to-end; island selection matched the independent manual analysis
+   exactly (island 6, tf=32/es=17). Visual check: sw=0 panels show
+   diffuse, near-identical class distributions for both splits (as
+   expected, no supervision signal yet); sw=10 shows train_final forming
+   visible tight sub-clusters (the "Initial"/blue class in particular)
+   while earlystop_final stays spread out, most clearly in the inset.
+
+g. Full test suite (unaffected -- no src/scripts/tests changes this
+   stage): 395 passed, 40 skipped, same 2 pre-existing unrelated failures
+   as before (stage 23(d), still untouched).
+
+27. Class x class neighbour-composition/enrichment heatmap + per-source
+    own-class fraction KDE (_knn10 companion to the "Initial
+    classification" UMAP + 5x5 distance-matrix figure) (2026-12-14)
+-------------------------------------------------------------------------------
+Located the figure to change: notebooks/classification_nested.ipynb, cell
+id "umkdemrg01" ("Initial classification: UMAP + 5x5 distance matrices +
+intra/inter-class KDE"). Confirmed its current data scope first (asked for
+by the user before any code): Row 1 (UMAP) reads `_sw_test_data` and Rows
+2/3 (5x5 Euclidean distance matrix, intra/inter KDE) read `_sw_l2_data` --
+BOTH are a single fixed fold (cross_val_1, the "single-backbone anchor"
+fallback), never averaged over the 5 CV folds, unlike this new figure's
+Row 2/3. Per instruction, that cell is UNTOUCHED; a NEW code cell
+("class_knn10_enrichment") was inserted immediately after it (between
+"umkdemrg01" and "f0cuzdiyy3p"), saving to a NEW filename
+(..._knn10.pdf) instead of overwriting umap_dist_class_{_ls_str}.pdf.
+
+a. src/suplat/eval/retrieval.py gained two ADDITIVE functions (nothing
+   existing touched):
+     - neighbor_class_fractions(sim, pool_labels, k) -- per-query fraction
+       of its k nearest pool neighbours carrying each pool class; the
+       shared core both Row 2 and Row 3 read off (same relationship as
+       ndcg_at_k -> ndcg_all_classes).
+     - neighbor_composition_at_k(sim, query_labels, pool_labels, k,
+       self_adjust) -- the class x class composition matrix (mean
+       per-class neighbour fraction for queries of class i) plus
+       pool_freq (class j's frequency within class-i queries' candidate
+       pool, used to turn composition into a chance-enrichment ratio:
+       composition/pool_freq, 1 = chance). self_adjust=True excludes a
+       class-i query's own membership from its own candidate pool only
+       (pool_freq[i,i] uses (count_i - 1)/(N-1); pool_freq[i, j!=i] stays
+       unadjusted) -- same convention as kth_same_class_distance_at_k's
+       self_adjust everywhere else in this module.
+   5 new tests in tests/test_diagnose_train_test_overfit.py: tight
+   clusters give >95% own-class neighbour fraction; one-hot labels'
+   per-query fractions sum to exactly 1; a hand-built 2-class example
+   verifies pool_freq's self-exclusion arithmetic exactly (not just
+   approximately); random (chance) labels give enrichment ~= 1 everywhere
+   (atol=0.25); tight clusters give diagonal enrichment > 2x, off-diagonal
+   < 0.5x. Full suite: 400 passed (28 in this file, +5 from this stage),
+   40 skipped, same 2 pre-existing unrelated failures as before (stage
+   23(d), still untouched) -- no new breakage.
+
+b. New cell design (3 rows x N cols, sw in {0, 0.1, 1, 10} via the cell
+   above's own `_sw_vals_cl`, guaranteeing identical columns):
+     - Row 1 (UMAP): byte-for-byte the SAME plotting code as the cell
+       above's CURRENT (already bottom-strip-fixed, see the island-inset
+       placement fix earlier this session) Row 1 -- same `_sw_test_data`/
+       `_find_islands`/`_pad_t_um`, not recomputed, including the
+       bottom-strip island-inset layout (not the old corner overlay).
+     - Row 2 (5x5 enrichment heatmap): queries and pool are test sources
+       only (self excluded via sim diagonal = -inf), restricted to PURE
+       single-class sources -- the SAME `_pure_mask` definition the cell
+       above's 5x5 Euclidean matrix uses (exactly one of the 5 initial-
+       class flags active; impure/unlabelled sources excluded entirely,
+       same as before). Per (sw, fold), `load_fold_sw_splits()` (already
+       used by the stage-25 KNN-10 cell; re-imported here under a fresh
+       `_cc_` alias, no reimplementation) loads L2-normalised
+       byol_preciseBN test projections + labels; `neighbor_composition_at_k`
+       (k=10, self_adjust=True) gives that fold's composition/pool_freq;
+       log2(composition/pool_freq) is averaged over the 5 folds (plain
+       nanmean -- unlike stage 25's cell, there is only ONE pool size here
+       (the fold's full pure-class test set), so no subsampling/draws or
+       make_rng() seeding is needed at all). One shared diverging
+       (RdBu_r, centred at 0) colour scale across all 4 sw panels; cells
+       annotated with the LINEAR enrichment value (2**log2, 2 decimals),
+       not the log2 value itself.
+     - Row 3 (KDE): neighbor_class_fractions's diagonal entry (fraction of
+       a query's 10 nearest neighbours sharing ITS OWN class), one curve
+       per class (class_colors, same order as `_INIT_NAMES_CL`), legend
+       with per-class means, pooled over all 5 folds' test sources,
+       shared x-axis [0, 1] across all 4 sw panels.
+   Real numbers (all 5/5 folds found for every sw): own-class diagonal
+   enrichment ranges ~1.3x (FRII, weakly separated from FRI) to ~16-21x
+   (Spirals at sw=10); FRI/FRII are mildly enriched with EACH OTHER too
+   (0.45-0.59x is still depletion, i.e. not confused) while Hybrids is
+   depleted against literally every other class (makes sense: a
+   "hybrid" of FRI/FRII sits between both, so its neighbours skew FRI/
+   FRII more than hybrid-hybrid) -- own-class KDE means ranked
+   FRII (0.81-0.85) > FRI (0.55-0.64) > Hybrids (0.50-0.62) > Rel.doubles
+   (0.39-0.51) > Spirals (0.24-0.34), consistent across all 4 sw, with a
+   small but consistent own-class increase from sw=0 to sw=10 for every
+   class.
+
+c. Smoke-tested in TWO stages, per instruction (notebook not executed;
+   user has it open in VS Code and closes it before any edit lands):
+     1. `exec()`-ing the LITERAL new-cell source string (read from the
+        same scratch file later spliced into the notebook, not a
+        separately-retyped copy) inside a harness namespace -- REAL
+        `_find_islands`/retrieval.py/`load_fold_sw_splits` against REAL
+        outputs/ fold data for the retrieval/enrichment math (so the
+        printed log2 numbers above are real, not synthetic), with only
+        Row 1's UMAP coordinates synthesised (fitting UMAP from scratch
+        here would need the whole notebook's state) -- including one
+        synthetic detached island, specifically to exercise the inset-
+        placement branch. Ran end-to-end with no exceptions; rendered
+        figure visually checked (saved to /tmp/.../scratchpad/, not
+        outputs/): heatmap colours/annotations and KDE legend all
+        correct, island inset sits below the main scatter as expected.
+     2. JSON-validity + cell-order check after splicing the real cell
+        into the notebook file directly (`json.load` succeeds; cell
+        order is exactly ...umkdemrg01, class_knn10_enrichment,
+        f0cuzdiyy3p...; `compile()` on the inserted cell's own source
+        succeeds).
+   execution_count=null, outputs=[] on the inserted cell -- NOT run, per
+   instruction.
+
 Next steps (not started)
 -------------------------
 - scripts/compare_pbn_selection.py's diff (stage 15: 41/50 selections

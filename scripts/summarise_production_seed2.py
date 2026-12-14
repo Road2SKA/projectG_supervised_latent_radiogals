@@ -511,7 +511,7 @@ def write_means_csv(rows, path):
 # (2003) corrected resampled t-test, with the Benavoli et al. (2017)
 # one-sided P(Delta>0) reading -- factored out into
 # src/suplat/eval/paired_stats.paired_comparison() (see
-# scripts/sanity_check_paired_stats.py for a reproduction check against the
+# tests/sanity_check_paired_stats.py for a reproduction check against the
 # notebook's own Fig. B.1 numbers). Comparisons: task="wsup", f=1
 # (initial_pure), for each of Linear probe / MLP1 / MLP2:
 #   - sw=0.1 vs sw=0 (both from task="wsup");

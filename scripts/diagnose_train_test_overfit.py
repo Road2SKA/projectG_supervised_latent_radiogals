@@ -13,6 +13,23 @@ src/suplat/eval/retrieval.py's `ndcg_all_classes`/`ndcg_at_k`, moved out
 of the notebook so this script and the notebook can never silently
 diverge):
 
+Subsampling seeds (claude/handover-nested-cv.md stage 24): each (fold,
+sw, test) cell gets its OWN rng via src/suplat/eval/retrieval.py's
+`make_rng(data_seed, fold, sw_index, test_id)` -- never a single rng
+shared and advanced sequentially across the whole fold x sw loop (stage
+23's finding: that made every cell's draws depend on execution order).
+`sw_index` is this script's own module-level SW_VALUES list position for
+that sw value (via `_sw_index()` below), NOT the position within whatever
+--sw-values subset a given run happens to use. Test 4's per-point
+representative draw (one 608-point sample per split, saved to
+overfit_knn10_dist_per_point.parquet below) goes further still: it uses
+its OWN fresh make_rng() call per split, rather than continuing test 4's
+aggregate-statistic rng -- continuing that rng turned out to make the
+representative sample depend on --n-draws too (earlystop_final is
+already at the 608 target size, so _subsample() never actually draws for
+it, silently shifting every OTHER split's "first" draw by an amount that
+depends on how many draws n_draws took for the splits before it).
+
   1. Pool-size control: subsample train_final down to the test-set size
      (--n-draws random draws, no replacement), within-pool nDCG@10 (self
      excluded) each draw. Compared against test's own within-pool nDCG@10.
@@ -51,9 +68,13 @@ Usage:
   python scripts/diagnose_train_test_overfit.py --dry-run
 
 Output (under --out-dir, default outputs/dataset_analysis/train_test_overfit/):
-  overfit_diag_per_fold.csv   — one row per (fold, sw)
-  overfit_diag_summary.csv    — one row per sw, mean + fold spread (std) over folds
-  overfit_diag.png            — 4 panels (one per test), x-axis sw, mean +/- fold std
+  overfit_diag_per_fold.csv         — one row per (fold, sw)
+  overfit_diag_summary.csv          — one row per sw, mean + fold spread (std) over folds
+  overfit_diag.png                  — 4 panels (one per test), x-axis sw, mean +/- fold std
+  overfit_knn10_dist_per_point.parquet (.csv if pyarrow/fastparquet unavailable)
+                                     — test 4's raw per-point distances (one representative
+                                       draw per fold, size-matched to 608); columns
+                                       fold, sw, split, class, class_name, distance
 """
 
 import argparse
@@ -68,10 +89,13 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from suplat.data.label_sets import ALL_CLASS_NAMES
 from suplat.eval.retrieval import (
     kth_same_class_distance,
+    kth_same_class_distance_per_point,
     l2_normalize,
     macro_ndcg,
+    make_rng,
     ndcg_all_classes,
     ndcg_at_k,
 )
@@ -89,6 +113,17 @@ FOLDS = [0, 1, 2, 3, 4]
 
 def _fmt_f(f):
     return str(int(f)) if f == int(f) else str(f)
+
+
+def _sw_index(sw, sw_values=SW_VALUES, tol=1e-9):
+    """Index of `sw` in the FIXED, canonical SW_VALUES list -- used as
+    make_rng()'s sw_index argument so a given sw value's seed never
+    depends on which subset/order a particular run's --sw-values uses."""
+    for i, v in enumerate(sw_values):
+        if abs(v - sw) <= tol:
+            return i
+    raise ValueError(f"sw={sw!r} is not one of the fixed SW_VALUES {sw_values} "
+                      f"-- make_rng() needs a canonical index, not an ad-hoc sw value.")
 
 
 def resolve_run_dir(outputs_root, fold, sw, f=1.0, tol=1e-9):
@@ -237,11 +272,34 @@ def memorisation_check(earlystop_final, train_final, rng, n_draws=20, k=NDCG_K):
     )
 
 
-def local_distances(splits, rng, n_draws=20, k=LOCAL_DIST_K):
+def local_distances(splits, rng, n_draws=20, k=LOCAL_DIST_K, collect_per_point=False,
+                     per_point_rng_factory=None):
     """Test 4: per-point distance to the k-th nearest same-class neighbour,
-    within each split's own pool, each size-matched to the smallest split."""
+    within each split's own pool, each size-matched to the smallest split.
+
+    Returns (out, per_point_records): `out` is the usual aggregate dict
+    (unchanged); `per_point_records` is a list of (split, class_idx,
+    distance) tuples from ONE representative draw per split (not all
+    n_draws), collected only when `collect_per_point=True` and
+    `per_point_rng_factory` is given (empty list otherwise).
+
+    The representative draw uses `per_point_rng_factory()` -- called ONCE
+    PER SPLIT to get a brand-new, independent rng -- rather than reusing
+    `rng`'s own running state (as an earlier version of this function did).
+    Reusing `rng` turned out to silently depend on `n_draws` and on which
+    split came before it in `splits`' iteration order: `earlystop_final`
+    is always already AT `target_size`, so `_subsample` returns it
+    unchanged WITHOUT consuming any draws from `rng` at all -- meaning
+    whichever split is iterated immediately after it had its "first" draw
+    silently shifted by a different amount depending on how many draws
+    n_draws took for the splits before it. `per_point_rng_factory` must
+    return a fresh rng each call (e.g. a `make_rng(...)` closure) so the
+    representative sample for a given split depends only on that split's
+    own key, never on n_draws or on any other split's consumption.
+    """
     target_size = min(len(proj) for proj, _ in splits.values())
     out = {}
+    per_point_records = []
     for name, (proj, labels) in splits.items():
         draws = []
         for _ in range(n_draws):
@@ -250,14 +308,26 @@ def local_distances(splits, rng, n_draws=20, k=LOCAL_DIST_K):
         draws = np.array(draws)
         out[f"{name}_mean"] = float(draws.mean())
         out[f"{name}_std"] = float(draws.std(ddof=1)) if len(draws) > 1 else 0.0
+
+        if collect_per_point and per_point_rng_factory is not None:
+            pp_proj, pp_labels = _subsample(proj, labels, target_size, per_point_rng_factory())
+            per_point_records.extend(
+                (name, c, d) for c, d in kth_same_class_distance_per_point(pp_proj, pp_labels, k=k)
+            )
     out["matched_size"] = target_size
-    return out
+    return out, per_point_records
 
 
-def run_one(outputs_root, data_dir, fold, sw, rng, n_draws, k):
-    splits = load_fold_sw_splits(outputs_root, data_dir, fold, sw, f=F_LABEL)
+def run_one(outputs_root, data_dir, fold, sw, data_seed, n_draws, k, collect_per_point=False):
+    """Run all four tests for one (fold, sw) cell. Each test that
+    subsamples gets its OWN rng from make_rng(data_seed, fold,
+    _sw_index(sw), test_id) -- test 2 (cross_retrieval) draws nothing and
+    needs none. See the module docstring / claude/handover-nested-cv.md
+    stage 24 for why this replaced a single shared, sequentially-advancing
+    rng."""
+    splits = load_fold_sw_splits(outputs_root, data_dir, fold, sw, f=F_LABEL, data_seed=data_seed)
     if splits is None:
-        return None
+        return None, []
 
     train_final = splits["train_final"]
     earlystop_final = splits["earlystop_final"]
@@ -268,22 +338,38 @@ def run_one(outputs_root, data_dir, fold, sw, rng, n_draws, k):
                n_earlystop_final=len(earlystop_final[0]),
                n_test=len(test[0]))
 
-    t1 = pool_size_control(train_final, test, rng, n_draws=n_draws, k=k)
+    sw_idx = _sw_index(sw)
+
+    rng1 = make_rng(data_seed, fold, sw_idx, test_id=1)
+    t1 = pool_size_control(train_final, test, rng1, n_draws=n_draws, k=k)
     row.update({f"t1_{key}": val for key, val in t1.items()})
 
     t2 = cross_retrieval(train_final, test, k=k)
     row.update({f"t2_{key}": val for key, val in t2.items()})
 
-    t3 = memorisation_check(earlystop_final, train_final, rng, n_draws=n_draws, k=k)
+    rng3 = make_rng(data_seed, fold, sw_idx, test_id=3)
+    t3 = memorisation_check(earlystop_final, train_final, rng3, n_draws=n_draws, k=k)
     row.update({f"t3_{key}": val for key, val in t3.items()})
 
-    t4 = local_distances(dict(train_final=train_final,
-                                    earlystop_final=earlystop_final,
-                                    test=test),
-                               rng, n_draws=n_draws, k=LOCAL_DIST_K)
+    rng4 = make_rng(data_seed, fold, sw_idx, test_id=4)
+    # Per-point representative-draw rng is DELIBERATELY its own fresh
+    # make_rng() call per split (via this factory), not rng4's running
+    # state -- see local_distances()'s docstring for why reusing rng4
+    # made the representative sample silently depend on n_draws.
+    per_point_rng_factory = (lambda: make_rng(data_seed, fold, sw_idx, test_id=4)) if collect_per_point else None
+    t4, per_point = local_distances(dict(train_final=train_final,
+                                          earlystop_final=earlystop_final,
+                                          test=test),
+                                     rng4, n_draws=n_draws, k=LOCAL_DIST_K,
+                                     collect_per_point=collect_per_point,
+                                     per_point_rng_factory=per_point_rng_factory)
     row.update({f"t4_{key}": val for key, val in t4.items()})
 
-    return row
+    # dict literal, not dict(...) kwargs -- "class" is a reserved keyword
+    # and can't be passed as a keyword argument name.
+    per_point_rows = [{"fold": fold, "sw": sw, "split": split, "class": cls, "distance": dist}
+                       for split, cls, dist in per_point]
+    return row, per_point_rows
 
 
 def make_figure(per_fold_df, out_path):
@@ -302,14 +388,23 @@ def make_figure(per_fold_df, out_path):
          "test", "train_final"),
     ]
 
+    # Equally-spaced CATEGORICAL x positions, labelled with the actual sw
+    # values -- a linear sw axis squashes the five sw<=1 points into the
+    # left tenth of the panel (sw=10 dominates the scale), making the
+    # low-sw structure unreadable.
+    g = per_fold_df.groupby("sw")
+    sw_sorted = sorted(g.groups.keys())
+    xs = np.arange(len(sw_sorted))
+
     fig, axes = plt.subplots(2, 2, figsize=(11, 8))
     for ax, (col_a, col_b, title, label_a, label_b) in zip(axes.flat, panels):
-        g = per_fold_df.groupby("sw")
         for col, label, marker in [(col_a, label_a, "o"), (col_b, label_b, "s")]:
-            mean = g[col].mean()
-            std = g[col].std(ddof=0).fillna(0.0)
-            ax.errorbar(mean.index, mean.values, yerr=std.values,
+            mean = g[col].mean().reindex(sw_sorted)
+            std = g[col].std(ddof=0).reindex(sw_sorted).fillna(0.0)
+            ax.errorbar(xs, mean.values, yerr=std.values,
                          marker=marker, label=label, capsize=3)
+        ax.set_xticks(xs)
+        ax.set_xticklabels([f"{sw:g}" for sw in sw_sorted])
         ax.set_title(title, fontsize=10)
         ax.set_xlabel("$w_{sup}$")
         ax.legend(fontsize=8)
@@ -331,7 +426,11 @@ def main():
     ap.add_argument("--sw-values", type=float, nargs="+", default=SW_VALUES)
     ap.add_argument("--n-draws", type=int, default=20)
     ap.add_argument("--k", type=int, default=NDCG_K)
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0,
+                     help="UNUSED since stage 24: each (fold, sw, test) cell now gets its "
+                          "own rng from make_rng(DATA_SEED, fold, sw_index, test_id), not a "
+                          "single seeded rng shared across the run. Kept only so existing "
+                          "callers that pass --seed don't break; has no effect.")
     ap.add_argument("--dry-run", action="store_true",
                      help="Print the (fold, sw) cells that would be processed and exit, "
                           "without loading any projections or writing any output.")
@@ -351,17 +450,18 @@ def main():
               f"{args.n_draws} draws each, k={args.k}. Nothing written.")
         return
 
-    rng = np.random.default_rng(args.seed)
     rows = []
+    per_point_rows = []
     for fold in args.folds:
         for sw in args.sw_values:
             print(f"fold={fold} sw={sw:g} ...", flush=True)
-            row = run_one(args.outputs_root, args.data_dir, fold, sw, rng,
-                           n_draws=args.n_draws, k=args.k)
+            row, per_point = run_one(args.outputs_root, args.data_dir, fold, sw, DATA_SEED,
+                                      n_draws=args.n_draws, k=args.k, collect_per_point=True)
             if row is None:
                 print(f"  SKIP fold={fold} sw={sw:g} (missing projections/splits)")
                 continue
             rows.append(row)
+            per_point_rows.extend(per_point)
 
     if not rows:
         sys.exit("ERROR: no (fold, sw) cell produced results -- check --outputs-root/--data-dir.")
@@ -380,6 +480,28 @@ def main():
     summary_path = args.out_dir / "overfit_diag_summary.csv"
     summary_df.to_csv(summary_path, index=False)
     print(f"Saved -> {summary_path}")
+
+    # Test 4's raw per-point 10th-same-class-neighbour distances (one
+    # representative draw per fold, size-matched to 608 -- see
+    # local_distances()/claude/handover-nested-cv.md stage 24), e.g. for a
+    # 10th-neighbour histogram. "class" is the integer label-column index
+    # (0-19, same order as labels_filtered.npy / ALL_CLASS_NAMES elsewhere
+    # in the repo); "class_name" is the corresponding ALL_CLASS_NAMES
+    # string, added for readability -- "class" is kept too since it's the
+    # stable join key back to labels_filtered.npy's columns. A point with
+    # multiple active labels (multi-hot) contributes one row PER label, so
+    # row counts per (fold, sw, split) exceed 608 -- that's expected, not
+    # a size-matching bug (verified: the underlying subsample is always
+    # exactly 608 points; see claude/handover-nested-cv.md stage 24).
+    per_point_df = pd.DataFrame(per_point_rows, columns=["fold", "sw", "split", "class", "distance"])
+    per_point_df.insert(4, "class_name", per_point_df["class"].map(dict(enumerate(ALL_CLASS_NAMES))))
+    per_point_path = args.out_dir / "overfit_knn10_dist_per_point.parquet"
+    try:
+        per_point_df.to_parquet(per_point_path, index=False)
+    except ImportError:
+        per_point_path = per_point_path.with_suffix(".csv")
+        per_point_df.to_csv(per_point_path, index=False)
+    print(f"Saved -> {per_point_path}  ({len(per_point_df)} rows)")
 
     fig_path = args.out_dir / "overfit_diag.png"
     make_figure(per_fold_df, fig_path)

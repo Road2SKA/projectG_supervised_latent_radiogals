@@ -7,12 +7,73 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy.stats import t as _t_dist
+from scipy.stats import ttest_rel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from suplat.eval.paired_stats import corrected_resampled_ttest, holm_correction, paired_comparison
 
 
 # ── corrected_resampled_ttest ───────────────────────────────────────────────
+
+def test_correction_term_equals_one_over_k_plus_n_test_over_n_train():
+    """The Nadeau-Bengio correction term is 1/K + n_test/n_train, applied
+    as se = sqrt(correction * var_d). Recover the correction term from the
+    function's own outputs (se**2 / var_d) and check it against the
+    formula directly, for an n_train/n_test pair that isn't 1:1 so the two
+    terms can't accidentally cancel into something else."""
+    diffs = np.array([0.1, -0.2, 0.3, -0.1, 0.05])
+    n_train, n_test = 100.0, 25.0
+    k = len(diffs)
+    _, var_d, se, _, _, _ = corrected_resampled_ttest(diffs, n_train, n_test)
+    recovered_correction = (se ** 2) / var_d
+    assert recovered_correction == pytest.approx(1.0 / k + n_test / n_train)
+
+
+def test_hand_worked_example_returns_expected_t_and_p():
+    """diffs = [1, 2, 3, 4, 5], n_train=10, n_test=5 (K=5):
+      mean(d) = 3, var(d, ddof=1) = 2.5
+      correction = 1/5 + 5/10 = 0.7
+      se = sqrt(0.7 * 2.5) = sqrt(1.75)
+      t = 3 / sqrt(1.75), df = 4
+    Checked against that closed-form arithmetic (not a second call to the
+    function under test), plus the two-sided p-value via an independent
+    scipy.stats.t call -- there's no simpler closed form for a Student-t
+    tail probability, so scipy's own CDF is the appropriate ground truth
+    there, exactly as instructed for the n_test/n_train=0 check below.
+    """
+    diffs = [1, 2, 3, 4, 5]
+    mean_d, var_d, se, t_stat, p_val, df = corrected_resampled_ttest(diffs, n_train=10.0, n_test=5.0)
+
+    expected_mean = 3.0
+    expected_var = 2.5
+    expected_se = np.sqrt(0.7 * 2.5)
+    expected_t = expected_mean / expected_se
+    expected_p = 2.0 * _t_dist.sf(abs(expected_t), 4)
+
+    assert mean_d == pytest.approx(expected_mean)
+    assert var_d == pytest.approx(expected_var)
+    assert se == pytest.approx(expected_se)
+    assert t_stat == pytest.approx(expected_t)
+    assert df == 4
+    assert p_val == pytest.approx(expected_p)
+
+
+def test_zero_n_test_over_n_train_reduces_to_ordinary_paired_ttest():
+    """With n_test/n_train = 0, the correction term collapses to 1/K --
+    the ordinary (uncorrected) paired-t standard error -- so the corrected
+    test must exactly reproduce scipy.stats.ttest_rel(diffs, 0) (a paired
+    t-test of `diffs` against an all-zero comparator, i.e. a one-sample
+    t-test of the differences against zero, which is what a paired t-test
+    of two samples whose difference is `diffs` reduces to)."""
+    diffs = np.array([1.5, -0.5, 2.0, 0.0, 1.0])
+
+    mean_d, var_d, se, t_stat, p_val, df = corrected_resampled_ttest(diffs, n_train=1000.0, n_test=0.0)
+    ref = ttest_rel(diffs, np.zeros_like(diffs))
+
+    assert t_stat == pytest.approx(ref.statistic)
+    assert p_val == pytest.approx(ref.pvalue)
+    assert df == ref.df
 
 def test_corrected_ttest_matches_hand_computation():
     diffs = np.array([0.01, 0.02, -0.01, 0.03, 0.02])
