@@ -147,15 +147,29 @@ TIE_BREAK_RULE_DESC = (
 )
 
 
-def resolve_run_dir(run_name, runs_root):
-    """Path to the run's training_seed_2 dir, or None if not found."""
-    if run_name == REUSED_RUN_NAME:
+def resolve_run_dir(run_name, runs_root, no_reuse=False):
+    """Path to the run's training_seed_2 dir, or None if not found.
+
+    no_reuse=True disables the PROD_BACKBONE_DIR substitution for
+    REUSED_RUN_NAME entirely -- every run_name (including REUSED_RUN_NAME)
+    is then resolved purely from runs_root, by globbing for a trained
+    checkpoint. Needed for an inductive sweep: PROD_BACKBONE_DIR is the
+    transductive production backbone, fitted on the full train+test pool --
+    never a valid substitute once a run_name must be resolved from a
+    pool-excluded, --fold-restricted inductive grid instead."""
+    if run_name == REUSED_RUN_NAME and not no_reuse:
         return PROD_BACKBONE_DIR if PROD_BACKBONE_DIR.is_dir() else None
     candidates = sorted(
         runs_root.glob(f"{run_name}_*"),
         key=lambda p: p.stat().st_mtime, reverse=True,
     )
-    return candidates[0] if candidates else None
+    if candidates:
+        return candidates[0]
+    # --no-timestamp runs (e.g. an inductive sweep) have no trailing
+    # "_<timestamp>" suffix to glob for -- the run dir name is run_name
+    # itself.
+    direct = runs_root / run_name
+    return direct if direct.is_dir() else None
 
 
 def fold_is_ready(run_dir, fold):
@@ -242,6 +256,13 @@ def parse_args():
     ap.add_argument("--out-dir", type=Path, default=None,
                      help="default: <sweep-root>/scoring")
     ap.add_argument("--folds", type=int, nargs="+", default=FOLDS)
+    ap.add_argument("--no-reuse", action="store_true", default=False,
+                     help="Disable the PROD_BACKBONE_DIR substitution for "
+                          f"{REUSED_RUN_NAME!r} entirely -- resolve every run_name, "
+                          "including that one, purely from --sweep-root. Default off "
+                          "(unchanged transductive behaviour). Required for an inductive "
+                          "sweep: the production backbone was fitted on the full "
+                          "transductive train+test pool, never a valid substitute here.")
     ap.add_argument("--configs", nargs="+", default=None,
                      help="restrict to these run_names (default: all 32)")
     return ap.parse_args()
@@ -266,7 +287,7 @@ def main():
     lr_encoder_f1 = {}  # run_name -> {fold: f1_macro}
 
     for run_name, cfg in sorted(configs.items()):
-        run_dir = resolve_run_dir(run_name, runs_root)
+        run_dir = resolve_run_dir(run_name, runs_root, no_reuse=args.no_reuse)
         if run_dir is None:
             print(f"[SKIP] {run_name}: no run directory found")
             continue

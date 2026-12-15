@@ -65,15 +65,28 @@ cd "${PROJECT}"
 mkdir -p outputs/logs/nested_v1/grid_heads_pbn
 
 DRY_RUN="${DRY_RUN:-0}"
+INDUCTIVE="${INDUCTIVE:-0}"
 BYOL_SUBDIR_NAME="byol_preciseBN"
 
-SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
-TUNINGVIEW_ROOT="${PERSIST_DIR}/outputs/grid_byol/tuningview"
-SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
-GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/heads"
+# ── INDUCTIVE / FOLDS switches (outputs/logs/inductive/00_audit.md) ────────
+# INDUCTIVE=0 (default): unchanged from origin/cross_val. INDUCTIVE=1:
+# reads from the inductive grid's own selection/byol_runs tree instead of
+# outputs/grid_byol/{selection,tuningview}, and restricts FOLDS to the
+# requested list (default still all 5).
+if [ "${INDUCTIVE}" = "1" ]; then
+    SPLITS_ROOT="${PERSIST_DIR}/outputs/inductive/data_splits/2"
+    SCORING_DIR="${PERSIST_DIR}/outputs/inductive/grid_byol/selection"
+    GRID_DIR="${PERSIST_DIR}/outputs/inductive/grid_classifiers/heads"
+else
+    SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
+    TUNINGVIEW_ROOT="${PERSIST_DIR}/outputs/grid_byol/tuningview"
+    SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
+    GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/heads"
+fi
 SEED=1
 F_LABEL=1
-FOLDS=(0 1 2 3 4)
+FOLDS="${FOLDS:-0 1 2 3 4}"
+read -ra FOLDS <<< "${FOLDS}"
 
 mkdir -p "${GRID_DIR}"
 
@@ -86,7 +99,11 @@ mkdir -p "${GRID_DIR}"
 #    tree's other 31 configs are archived; tuningview/ already holds
 #    exactly the right backbone, including its data/byol_preciseBN/
 #    arrays, for each fold). SELECTED is still read purely for the
-#    provenance echo below. ──────────────────────────────────────────────
+#    provenance echo below. INDUCTIVE=1 never uses tuningview -- it reads
+#    the grid-selected backbone's run dir DIRECTLY and deterministically
+#    (the inductive grid trains with --no-timestamp, so no glob is
+#    needed), per outputs/logs/inductive/00_audit.md's finding that no
+#    script ever created tuningview/ in the first place. ─────────────────
 declare -A FOLD_RUN_DIR
 for FOLD in "${FOLDS[@]}"; do
     SELECTED=$(python3 -c "
@@ -98,7 +115,11 @@ with open('${SCORING_DIR}/selection_v1_fold${FOLD}.json') as fh:
         echo "ERROR: could not read selected_config from ${SCORING_DIR}/selection_v1_fold${FOLD}.json" >&2
         exit 1
     fi
-    FOLD_RUN_DIR[$FOLD]="${TUNINGVIEW_ROOT}/fold${FOLD}"
+    if [ "${INDUCTIVE}" = "1" ]; then
+        FOLD_RUN_DIR[$FOLD]="${PERSIST_DIR}/outputs/inductive/grid_byol/byol_runs/${SELECTED}/data_seed_2/training_seed_2/cross_val_${FOLD}"
+    else
+        FOLD_RUN_DIR[$FOLD]="${TUNINGVIEW_ROOT}/fold${FOLD}"
+    fi
     echo "fold ${FOLD}: selected_config=${SELECTED}  run-dir=${FOLD_RUN_DIR[$FOLD]}"
 done
 

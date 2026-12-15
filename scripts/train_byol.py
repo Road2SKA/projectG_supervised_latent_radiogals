@@ -34,6 +34,7 @@ from tqdm import tqdm
 
 from suplat.data.data_samplers import BYOLSupDataset, UnlabelledBYOLDataset, weights_closest, weights_ponderate
 from suplat.data.augmentations import get_augmentation
+from suplat.data.pretraining_pool import pretraining_pool_indices
 from suplat.models.byol_models import (
     BYOLEfficient, BYOLEfficientNetB0,
     BYOLPretrainedBackbone,
@@ -244,6 +245,34 @@ def parse_args():
                          "are extracted from the RECALIBRATED model -- eliminating this bug "
                          "for every new run by default.")
 
+    ap.add_argument("--inductive", action="store_true", default=False,
+                    help="Exclude this fold's test images (and, with "
+                         "--pool-exclude-name, its own val/earlystop images too) from "
+                         "everything the run fits: the LI-BYOL pretraining pool (no "
+                         "test_unlab_ds_s at either ConcatDataset site), the in-script "
+                         "precise-BN forward pass, and the diagnostic PCA fit. Requires "
+                         "--cross-val; --fold is optional -- with --fold, inductive mode "
+                         "applies to that one fold; without it, every one of the 5 folds "
+                         "runs inductively, each excluding only ITS OWN test/val/earlystop "
+                         "images, exactly like transductive --cross-val runs every fold in "
+                         "one process.")
+    ap.add_argument("--pool-exclude-name", action="append", default=None,
+                    help="Repeatable split-file NAME (e.g. val_idx_f1.npy, "
+                         "earlystop_final_idx_f1.npy) -- NEVER a path -- resolved INSIDE "
+                         "the fold loop as SPLITS_DIR/cross_val_<fi>/<name>, so every fold "
+                         "excludes its OWN copy of that file, never another fold's. "
+                         "Indices named this way are removed ENTIRELY from the "
+                         "pretraining pool (unlike --labelled-pool-restrict-file, which "
+                         "only routes non-eligible images through as pixels-only "
+                         "unlabelled -- these images are neither an anchor nor a friend "
+                         "nor pixels-only; they simply never enter the training "
+                         "ConcatDataset). The union of every name given is excluded, per "
+                         "fold. Missing for a fold about to run is a hard error, raised "
+                         "before that fold trains. Only valid with --inductive (error "
+                         "otherwise) -- embeddings/index files for the whole --f-label "
+                         "pool are still written as before; only the TRAINING pool's "
+                         "composition changes.")
+
     return ap.parse_args()
 
 # =============================================================================
@@ -254,6 +283,24 @@ args = parse_args()
 if args.projector == 'mlp' and args.projection_dim is None:
     print("ERROR: --projection-dim is required when --projector mlp", file=_sys.stderr)
     _sys.exit(1)
+
+if args.inductive and not args.cross_val:
+    print("ERROR: --inductive requires --cross-val (--fold is optional).",
+          file=_sys.stderr)
+    _sys.exit(1)
+
+if args.pool_exclude_name and not args.inductive:
+    print("ERROR: --pool-exclude-name requires --inductive.", file=_sys.stderr)
+    _sys.exit(1)
+
+if args.pool_exclude_name:
+    import os as _os
+    _bad = [n for n in args.pool_exclude_name if _os.sep in n or (_os.altsep and _os.altsep in n)]
+    if _bad:
+        print(f"ERROR: --pool-exclude-name must be a bare file NAME, never a path "
+              f"(fold-specific paths must never be passed on the command line): {_bad}",
+              file=_sys.stderr)
+        _sys.exit(1)
 
 # Model hyperparameters
 BATCH_SIZE = args.batch_size
@@ -279,6 +326,11 @@ F_LABEL = args.f_label
 LABELLED_POOL_RESTRICT_IDX = (
     np.load(args.labelled_pool_restrict_file) if args.labelled_pool_restrict_file else None
 )
+# POOL_EXCLUDE_NAMES is resolved to actual indices PER FOLD (never globally --
+# see the --inductive fold loop), since each fold's val_idx_f1.npy/
+# earlystop_final_idx_f1.npy etc. is a DIFFERENT file under that fold's own
+# SPLITS_DIR/cross_val_<fi>/ subdirectory.
+POOL_EXCLUDE_NAMES = args.pool_exclude_name
 CLASS_WEIGHT_MODE     = args.class_weight_mode
 CLASS_WEIGHT_STRENGTH = args.class_weight_strength
 
@@ -290,6 +342,7 @@ TRAINING_SEED = args.training_seed
 DATA_SEED = args.data_seed if args.data_seed is not None else TRAINING_SEED
 CROSS_VAL = args.cross_val
 CV_N_FOLDS = 5
+INDUCTIVE = args.inductive
 torch.manual_seed(TRAINING_SEED)
 if torch.cuda.is_available():
     torch.cuda.manual_seed(TRAINING_SEED)
@@ -1006,11 +1059,16 @@ np.random.seed(DATA_SEED)
 
 _f_str = str(F_LABEL).rstrip('0').rstrip('.') if '.' in str(F_LABEL) else str(int(F_LABEL))
 
-def _build_split_datasets_and_loaders(train_idx, test_idx, nw):
+def _build_split_datasets_and_loaders(train_idx, test_idx, nw, pool_exclude_idx=None):
     """
     Given pre-determined train/test index arrays, build all datasets, data loaders,
     apply the labelled/unlabelled mask and class-weight logic, and save split index files
     to splits_dir.  Returns a dict with keys needed for training and downstream.
+
+    pool_exclude_idx: dataset-level indices (already resolved by the caller
+    for THIS fold -- see POOL_EXCLUDE_NAMES/--pool-exclude-name) to remove
+    entirely from the pretraining pool. None for the non-CV path (which
+    --inductive never reaches) and for CV folds with no --pool-exclude-name.
     """
     train_images_s = images[train_idx]
     train_labels_s = labels[train_idx]
@@ -1042,9 +1100,8 @@ def _build_split_datasets_and_loaders(train_idx, test_idx, nw):
     lab_train_idx  = train_idx[labelled_mask]
     unlab_train_idx = train_idx[~labelled_mask]
 
-    print(f"  Train BYOL total: {len(train_idx) + len(test_idx)} "
-          f"({len(lab_images_s)} labelled, {len(unlab_images_s)} unlabelled train, "
-          f"{len(test_images_s)} test as unlabelled)")
+    print(f"  Train split: {len(train_idx)} "
+          f"({len(lab_images_s)} labelled, {len(unlab_images_s)} unlabelled train)")
     print(f"  Test:  {len(test_images_s)}")
 
     # Datasets
@@ -1064,9 +1121,12 @@ def _build_split_datasets_and_loaders(train_idx, test_idx, nw):
         train_extract_loader_s = DataLoader(train_unlab_ds_s, batch_size=BATCH_SIZE, shuffle=False,
                                             num_workers=nw, pin_memory=use_cuda)
 
-    # Test images always enter the BYOL training pool regardless of F_LABEL or supervision_weight.
+    # Test images enter the BYOL training pool by default regardless of
+    # F_LABEL or supervision_weight; --inductive excludes them so this
+    # fold's test images never feed anything fitted during pretraining.
     test_unlab_ds_s = UnlabelledBYOLDataset(test_images_s, transform=byol_strong_aug)
-    _train_combined_s = ConcatDataset([_train_combined_s, test_unlab_ds_s])
+    if not INDUCTIVE:
+        _train_combined_s = ConcatDataset([_train_combined_s, test_unlab_ds_s])
 
     # precompute per-sample weights and attach to the labelled dataset.
     if CLASS_WEIGHT_MODE is not None and train_lab_ds_s is not None and F_LABEL > 0:
@@ -1106,24 +1166,88 @@ def _build_split_datasets_and_loaders(train_idx, test_idx, nw):
     #    change labelled_train_idx_f{f}.npy or train_extract_loader_s's rows
     #    -- those still cover the WHOLE --f-label pool, unchanged -- only
     #    the TRAINING loader's composition changes. ─────────────────────────
+    friend_eligible = None
     if LABELLED_POOL_RESTRICT_IDX is not None and train_lab_ds_s is not None:
         friend_eligible = np.isin(lab_train_idx, LABELLED_POOL_RESTRICT_IDX)
         n_excluded = int((~friend_eligible).sum())
         print(f"  Friend-loss-eligible (labelled-pool-restrict): "
               f"{int(friend_eligible.sum())}/{len(friend_eligible)} "
               f"({n_excluded} routed through as pixels-only unlabelled)")
-        if n_excluded > 0:
-            lab_df_eligible = pd.DataFrame(sup_lab_labels_s[friend_eligible])
+
+    # ── --pool-exclude-name (--inductive only): remove these dataset-level
+    #    indices (e.g. val_idx_f1.npy, earlystop_final_idx_f1.npy) ENTIRELY
+    #    from the training pool -- unlike the restrict-file block above,
+    #    which still routes non-eligible images through as pixels-only
+    #    unlabelled, an excluded image here is neither an anchor, nor a
+    #    friend, nor pixels-only; it simply never enters the training
+    #    ConcatDataset. train_extract_loader_s/unlab_extract_loader_s (built
+    #    from the UNFILTERED train_lab_ds_s/train_unlab_ds_s above) are
+    #    untouched -- embeddings/index files for the whole --f-label pool
+    #    are still written as before; scoring needs val/earlystop
+    #    embeddings too. ───────────────────────────────────────────────────
+    pool_keep_lab = np.ones(len(lab_train_idx), dtype=bool)
+    pool_keep_unlab = np.ones(len(unlab_train_idx), dtype=bool)
+    if pool_exclude_idx is not None:
+        pool_keep_lab = ~np.isin(lab_train_idx, pool_exclude_idx)
+        pool_keep_unlab = ~np.isin(unlab_train_idx, pool_exclude_idx)
+        n_excluded_in_train = int(np.isin(train_idx, pool_exclude_idx).sum())
+        n_outside_train = len(pool_exclude_idx) - int(np.isin(pool_exclude_idx, train_idx).sum())
+        print(f"  Pool-exclude (--pool-exclude-name): {n_excluded_in_train}/{len(train_idx)} "
+              f"train images removed entirely from the pretraining pool.")
+        if n_outside_train > 0:
+            print(f"  WARNING: --pool-exclude-name contains {n_outside_train} index/indices "
+                  f"not present in this fold's train_idx (e.g. test-fold or invalid) -- "
+                  f"these have no effect on the pool.")
+
+    _friend_mask_rebuild = friend_eligible is not None and (~friend_eligible).any()
+    _pool_exclude_rebuild = pool_exclude_idx is not None and (
+        (~pool_keep_lab).any() or (~pool_keep_unlab).any())
+    if _friend_mask_rebuild or _pool_exclude_rebuild:
+        _friend_eligible_eff = friend_eligible if friend_eligible is not None \
+            else np.ones(len(lab_train_idx), dtype=bool)
+        _friend_mask = _friend_eligible_eff & pool_keep_lab
+        _pixels_only_mask = (~_friend_eligible_eff) & pool_keep_lab
+
+        _parts = []
+        if _friend_mask.any():
+            lab_df_eligible = pd.DataFrame(sup_lab_labels_s[_friend_mask])
             train_lab_ds_for_loss = BYOLSupDataset(
-                tags_data=lab_df_eligible, img_data=lab_images_s[friend_eligible],
+                tags_data=lab_df_eligible, img_data=lab_images_s[_friend_mask],
                 transform=byol_strong_aug, friend_transform=byol_strong_aug,
                 weightfunc=WEIGHTING_FUNC)
             if getattr(train_lab_ds_s, "sample_weights", None) is not None:
-                train_lab_ds_for_loss.sample_weights = train_lab_ds_s.sample_weights[friend_eligible]
-            excluded_unlab_ds = UnlabelledBYOLDataset(
-                lab_images_s[~friend_eligible], transform=byol_strong_aug)
-            _train_combined_s = ConcatDataset(
-                [train_lab_ds_for_loss, excluded_unlab_ds, train_unlab_ds_s, test_unlab_ds_s])
+                train_lab_ds_for_loss.sample_weights = train_lab_ds_s.sample_weights[_friend_mask]
+            _parts.append(train_lab_ds_for_loss)
+        if _pixels_only_mask.any():
+            _parts.append(UnlabelledBYOLDataset(
+                lab_images_s[_pixels_only_mask], transform=byol_strong_aug))
+        if pool_keep_unlab.any():
+            _parts.append(UnlabelledBYOLDataset(
+                unlab_images_s[pool_keep_unlab], transform=byol_strong_aug))
+        if not INDUCTIVE:
+            _parts.append(test_unlab_ds_s)
+        _train_combined_s = ConcatDataset(_parts)
+
+    # Dataset-level indices making up the pool above, in the exact stacking
+    # order of whichever ConcatDataset branch above is live (see
+    # suplat.data.pretraining_pool.pretraining_pool_indices's docstring).
+    pool_idx = pretraining_pool_indices(
+        lab_train_idx, unlab_train_idx, test_idx,
+        friend_eligible=friend_eligible, inductive=INDUCTIVE, exclude_idx=pool_exclude_idx)
+    assert len(pool_idx) == len(_train_combined_s), (
+        f"pretraining pool bookkeeping mismatch: pool_idx has {len(pool_idx)} entries "
+        f"but _train_combined_s has {len(_train_combined_s)}")
+    if INDUCTIVE:
+        assert np.intersect1d(pool_idx, test_idx).size == 0, (
+            "inductive pretraining pool must not contain any test-fold index")
+    if pool_exclude_idx is not None:
+        assert np.intersect1d(pool_idx, pool_exclude_idx).size == 0, (
+            "pretraining pool must not contain any --pool-exclude-name index")
+        assert len(pool_idx) == len(train_idx) - n_excluded_in_train, (
+            f"pool size {len(pool_idx)} != len(train_idx) ({len(train_idx)}) - "
+            f"excluded-in-train_idx ({n_excluded_in_train})")
+    print(f"  LI-BYOL pretraining pool: {len(pool_idx)} images "
+          f"(test images {'EXCLUDED (--inductive)' if INDUCTIVE else 'included'})")
 
     train_loader_s = DataLoader(_train_combined_s, batch_size=BATCH_SIZE, shuffle=True,
                                 drop_last=True, num_workers=nw, pin_memory=use_cuda,
@@ -1162,6 +1286,7 @@ def _build_split_datasets_and_loaders(train_idx, test_idx, nw):
         unlabelled_images=unlab_images_s,
         labelled_train_idx=lab_train_idx,
         unlabelled_train_idx=unlab_train_idx,
+        pretrain_pool_index=pool_idx,
     )
 
 
@@ -1213,6 +1338,7 @@ if not CROSS_VAL:
     labelled_images      = _split['labelled_images']
     unlabelled_images    = _split['unlabelled_images']
     unlabelled_train_idx = _split['unlabelled_train_idx']
+    pretrain_pool_index  = _split['pretrain_pool_index']
     train_extract_loader = _split['train_extract_loader']
     unlab_extract_loader = _split['unlab_extract_loader']
     train_loader         = _split['train_loader']
@@ -1251,6 +1377,8 @@ if not CROSS_VAL:
                'test_idx': test_idx, 'labelled_images': labelled_images,
                'unlabelled_images': unlabelled_images,
                'unlabelled_train_idx': unlabelled_train_idx,
+               'pretrain_pool_index': pretrain_pool_index,
+               'pool_exclude_resolved_paths': [],
                'unlab_extract_loader': unlab_extract_loader}]
 
 else:
@@ -1268,7 +1396,31 @@ else:
         print(f"CROSS-VALIDATION FOLD {_fi + 1}/{CV_N_FOLDS}")
         print(f"{'='*70}")
 
-        _split = _build_split_datasets_and_loaders(_fold_train_idx, _fold_test_idx, _nw)
+        # --pool-exclude-name is a bare file NAME (validated above, never a
+        # path) resolved HERE, per fold, as THIS fold's own
+        # SPLITS_DIR/cross_val_<fi>/<name> -- so --fold omitted (all 5
+        # folds, one process) correctly reads each fold's OWN val/earlystop
+        # file, never fold 0's reused across every fold. Pre-existing
+        # artefacts from make_val_split_cv.py/make_earlystop_splits_cv.py
+        # (not written by this script) -- missing is a hard error, raised
+        # before this fold does anything else.
+        _fold_pool_exclude_idx = None
+        _fold_pool_exclude_paths = []
+        if POOL_EXCLUDE_NAMES:
+            _fold_exclude_dir = SPLITS_DIR / f'cross_val_{_fi}'
+            _exclude_parts = []
+            for _name in POOL_EXCLUDE_NAMES:
+                _p = _fold_exclude_dir / _name
+                if not _p.exists():
+                    print(f"ERROR: --pool-exclude-name {_name!r} not found for fold {_fi}: "
+                          f"{_p}", file=_sys.stderr)
+                    _sys.exit(1)
+                _exclude_parts.append(np.load(_p))
+                _fold_pool_exclude_paths.append(str(_p))
+            _fold_pool_exclude_idx = np.unique(np.concatenate(_exclude_parts))
+
+        _split = _build_split_datasets_and_loaders(
+            _fold_train_idx, _fold_test_idx, _nw, pool_exclude_idx=_fold_pool_exclude_idx)
 
         # Create per-fold output subdirectory tree
         _fold_out_dir       = OUTPUT_DIR / f'cross_val_{_fi}'
@@ -1337,6 +1489,8 @@ else:
             'labelled_images':      _split['labelled_images'],
             'unlabelled_images':    _split['unlabelled_images'],
             'unlabelled_train_idx': _split['unlabelled_train_idx'],
+            'pretrain_pool_index':  _split['pretrain_pool_index'],
+            'pool_exclude_resolved_paths': _fold_pool_exclude_paths,
             'unlab_extract_loader': _split['unlab_extract_loader'],
         })
 
@@ -1372,9 +1526,16 @@ for _item in _items:
     _labelled_images_cur      = _item['labelled_images']
     _unlabelled_images_cur    = _item['unlabelled_images']
     _unlabelled_train_idx_cur = _item['unlabelled_train_idx']
+    _pretrain_pool_index_cur  = _item['pretrain_pool_index']
+    _pool_exclude_paths_cur   = _item['pool_exclude_resolved_paths']
     _unlab_extract_loader_cur = _item['unlab_extract_loader']
 
     history['test_loss'] = avg_test_loss
+
+    # New file, independent of the existing *_index.npy files extract_cv_projections.py
+    # writes later -- the exact dataset-level indices this fold's BYOL pretraining pool
+    # was built from (see suplat.data.pretraining_pool.pretraining_pool_indices).
+    np.save(_byol_dir_item / 'pretrain_pool_index.npy', _pretrain_pool_index_cur)
 
     # =========================================================================
     # SAVE MODEL AND HISTORY
@@ -1411,6 +1572,9 @@ for _item in _items:
             'class_weight_mode': CLASS_WEIGHT_MODE,
             'class_weight_strength': CLASS_WEIGHT_STRENGTH,
             'label_type': args.label_type,
+            'inductive': INDUCTIVE,
+            'pool_exclude_files': _pool_exclude_paths_cur,
+            'pretrain_pool_size': int(len(_pretrain_pool_index_cur)),
         }
     }, _chk_path)
 
@@ -1447,18 +1611,35 @@ for _item in _items:
         print(f"  Reset {len(touched_enc)} BatchNorm module(s) in the online encoder and "
               f"{len(touched_proj)} in the online projector to cumulative-average mode.")
 
+        if INDUCTIVE:
+            # pool_idx (not the train/unlabelled/test loader tuple below) is
+            # the pretraining pool's own source of truth once --pool-exclude-
+            # file can carve val/earlystop images back out of train/unlab --
+            # train_extract_loader/_unlab_extract_loader_cur always cover the
+            # WHOLE --f-label pool, unfiltered (see the comment above the
+            # --pool-exclude-name block in _build_split_datasets_and_loaders).
+            _pool_recal_ds = UnlabelledBYOLDataset(images[_pretrain_pool_index_cur], transform=None)
+            _recal_loaders = (DataLoader(_pool_recal_ds, batch_size=BATCH_SIZE, shuffle=False,
+                                         num_workers=_nw, pin_memory=use_cuda),)
+            _recal_pool_desc = f"pretrain_pool_index ({len(_pretrain_pool_index_cur)} images)"
+        else:
+            _recal_loaders = (train_extract_loader, _unlab_extract_loader_cur, _test_extract_loader)
+            _recal_pool_desc = "train + unlabelled + test pools"
+        print(f"  Recalibration pool: {_recal_pool_desc} "
+              f"(test {'EXCLUDED (--inductive)' if INDUCTIVE else 'included'}).")
+
         model.train()
         n_seen = 0
         with torch.no_grad():
-            for loader in (train_extract_loader, _unlab_extract_loader_cur, _test_extract_loader):
+            for loader in _recal_loaders:
                 for x1, *_rest in loader:
                     x1 = x1.to(device)
                     representation = model.online_encoder(x1)
                     model.online_projector(representation)
                     n_seen += x1.shape[0]
         model.eval()
-        print(f"  Recalibration forward pass complete ({n_seen} images: train + "
-              f"unlabelled + test pools, unaugmented).")
+        print(f"  Recalibration forward pass complete ({n_seen} images: "
+              f"{_recal_pool_desc}, unaugmented).")
 
         _precise_chk_path = _out_dir / 'byol_model_best_preciseBN.pt'
         _precise_ckpt = torch.load(_chk_path, map_location="cpu")
@@ -1569,9 +1750,22 @@ for _item in _items:
     # PCA VARIANCE ANALYSIS  (dimensionality collapse diagnostic)
     # =========================================================================
     print(f"\nComputing PCA variance analysis{_label}...")
-    _pca_all = np.concatenate(
-        [p for p in [unlab_projections, train_projections, test_projections] if p is not None]
-    )
+    if INDUCTIVE:
+        # Fit on pool_idx projections only -- train_projections/unlab_projections
+        # cover the WHOLE --f-label pool, unfiltered, so --pool-exclude-name
+        # images must be mapped out via pool_idx, not just test (already
+        # absent from train_projections/unlab_projections/test_projections
+        # entirely -- there is no test block to drop here).
+        _idx_order = train_idx if unlab_projections is None \
+            else np.concatenate([train_idx, _unlabelled_train_idx_cur])
+        _proj_order = train_projections if unlab_projections is None \
+            else np.concatenate([train_projections, unlab_projections])
+        _row_of_idx = {int(i): r for r, i in enumerate(_idx_order)}
+        _pool_rows = np.array([_row_of_idx[int(i)] for i in _pretrain_pool_index_cur], dtype=np.int64)
+        _pca_all = _proj_order[_pool_rows]
+    else:
+        _pca_sources = [unlab_projections, train_projections, test_projections]
+        _pca_all = np.concatenate([p for p in _pca_sources if p is not None])
     _n_pca_components = min(128, _pca_all.shape[1])
     _pca_diag = PCA(n_components=_n_pca_components, random_state=TRAINING_SEED)
     _pca_diag.fit(_pca_all)

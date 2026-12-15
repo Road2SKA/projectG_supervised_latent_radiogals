@@ -1,0 +1,358 @@
+"""DRY_RUN equivalence/invariant tests for every job script touched by the
+inductive-mode-for-nested-CV plan (outputs/logs/inductive/00_audit.md,
+01_pbn_provenance.md, 02_run_order.md). Nothing here ever runs python or
+touches disk beyond writing/removing small fake selection/config JSON
+files this test creates itself under outputs/inductive/ (never under any
+pre-existing outputs/ subtree) -- every job script is invoked with
+DRY_RUN=1 only.
+
+Two kinds of check, matching the task's own testing requirements:
+  1. INDUCTIVE=0, default FOLDS: DRY_RUN output is IDENTICAL to
+     origin/cross_val's version of the same script (via `git show`), for
+     every job that has a direct origin counterpart. A few jobs are new
+     (no origin equivalent at all -- the grid/final-backbone precise-BN
+     recalibration jobs, the final-classifiers summary job) and are
+     explicitly exempted, noted inline.
+  2. INDUCTIVE=1, FOLDS=0 and FOLDS="0 1 2 3 4": no command references
+     any transductive output root, "tuningview", or the reused production
+     backbone; every train_byol.py call carries --inductive/
+     --no-precise-bn/the correct --pool-exclude-name; array sizes (number
+     of non-SKIP tasks) match the requested fold count.
+"""
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+JOBS_DIR = REPO_ROOT / "jobs"
+INDUCTIVE_ROOT = REPO_ROOT / "outputs" / "inductive"
+
+FORBIDDEN_SUBSTRINGS = (
+    "outputs/grid_byol/", "outputs/final_byol/", "outputs/grid_classifiers/",
+    "outputs/final_classifiers/", "tuningview",
+    "byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1",
+)
+
+
+def _run_dry(script_path, env_overrides, timeout=90):
+    env = dict(os.environ)
+    env.update({k: str(v) for k, v in env_overrides.items()})
+    result = subprocess.run(
+        ["bash", str(script_path)], cwd=REPO_ROOT, env=env,
+        capture_output=True, text=True, timeout=timeout,
+    )
+    return result
+
+
+_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*(?:CET|CEST|UTC)?")
+
+
+def _strip_timestamps(text):
+    """Replace every ISO-ish wall-clock timestamp (legitimately differs
+    between two invocations a second apart, wherever it appears in a
+    line -- a bare START:/END: line or embedded in a decorated header)
+    before comparing output."""
+    return _TIMESTAMP_RE.sub("<TIMESTAMP>", text)
+
+
+def _origin_text(relpath):
+    result = subprocess.run(
+        ["git", "show", f"origin/cross_val:{relpath}"],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, f"git show failed for {relpath}: {result.stderr}"
+    return result.stdout
+
+
+def _assert_dry_run_identical_to_origin(script_relpath, origin_relpath, task_ids, extra_env=None):
+    import tempfile
+    origin_text = _origin_text(origin_relpath)
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as fh:
+        fh.write(origin_text)
+        origin_script = Path(fh.name)
+    try:
+        for task_id in task_ids:
+            env = {"DRY_RUN": "1", "SLURM_ARRAY_TASK_ID": task_id}
+            if extra_env:
+                env.update(extra_env)
+            got = _run_dry(JOBS_DIR / script_relpath, env)
+            want = _run_dry(origin_script, env)
+            assert _strip_timestamps(got.stdout) == _strip_timestamps(want.stdout), (
+                f"{script_relpath} task {task_id}: INDUCTIVE=0 output diverged from origin\n"
+                f"--- origin ---\n{want.stdout}\n--- modified ---\n{got.stdout}")
+    finally:
+        origin_script.unlink(missing_ok=True)
+
+
+# ── fixtures: minimal fake selection/config files under outputs/inductive/ ──
+
+@pytest.fixture
+def inductive_sandbox():
+    """Creates outputs/inductive/grid_byol/selection/selection_v1_fold<i>.json
+    for i in 0-4 (each pointing at a distinct fake config name so tests can
+    tell folds apart), plus the matching empty run-dir skeletons. Tears
+    down everything it created -- never touches the real
+    outputs/inductive/data_splits symlink."""
+    created_dirs = []
+    sel_dir = INDUCTIVE_ROOT / "grid_byol" / "selection"
+    sel_dir.mkdir(parents=True, exist_ok=True)
+    created_dirs.append(INDUCTIVE_ROOT / "grid_byol")
+
+    configs_by_fold = {}
+    for fold in range(5):
+        cfg = f"pd128_qext_v1_wd1e-4_lrconst" if fold % 2 == 0 else "pd512_qsmp_v1_wd1e-3_lrstep"
+        configs_by_fold[fold] = cfg
+        (sel_dir / f"selection_v1_fold{fold}.json").write_text(
+            f'{{"selected_config": "{cfg}"}}')
+
+    yield configs_by_fold
+
+    import shutil
+    for d in created_dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _array_output_for_folds(script_path, folds_str, n_tasks, extra_env=None):
+    """Runs script_path DRY_RUN=1 INDUCTIVE=1 FOLDS=<folds_str> for
+    SLURM_ARRAY_TASK_ID in range(n_tasks); returns the list of (task_id,
+    stdout) pairs."""
+    out = []
+    for i in range(n_tasks):
+        env = {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": folds_str, "SLURM_ARRAY_TASK_ID": i}
+        if extra_env:
+            env.update(extra_env)
+        result = _run_dry(script_path, env)
+        out.append((i, result.stdout + result.stderr))
+    return out
+
+
+def _assert_no_forbidden_substrings(all_text):
+    for bad in FORBIDDEN_SUBSTRINGS:
+        assert bad not in all_text, f"forbidden substring {bad!r} found in output"
+
+
+def _cmd_lines(text, matching=None):
+    lines = [ln[len("[CMD] "):] for ln in text.splitlines() if ln.startswith("[CMD] ")]
+    if matching:
+        lines = [ln for ln in lines if matching in ln]
+    return lines
+
+
+# ── Task 0: the grid job ────────────────────────────────────────────────
+
+GRID_JOB = "byol_hyperparameter_tuning/sbatch_hpsweep_nested_seed2.sh"
+GRID_JOB_ORIGIN = "jobs/_archive/sbatch_hpsweep_nested_seed2.sh"
+
+
+def test_grid_job_inductive_off_matches_origin():
+    _assert_dry_run_identical_to_origin(GRID_JOB, GRID_JOB_ORIGIN,
+                                         task_ids=["0", "6", "15", "16", "31"])
+
+
+def test_grid_job_inductive_on_fold0():
+    outputs = _array_output_for_folds(JOBS_DIR / GRID_JOB, "0", 16)
+    all_text = "\n".join(o for _, o in outputs)
+    _assert_no_forbidden_substrings(all_text)
+    cmds = _cmd_lines(all_text, matching="train_byol.py")
+    assert len(cmds) == 16, f"expected 16 train_byol.py commands (16 configs x 1 fold), got {len(cmds)}"
+    for cmd in cmds:
+        assert "--inductive" in cmd and "--no-precise-bn" in cmd
+        assert "--pool-exclude-name val_idx_f1.npy" in cmd
+        assert "--fold 0" in cmd
+
+
+def test_grid_job_inductive_on_all_folds():
+    outputs = _array_output_for_folds(JOBS_DIR / GRID_JOB, "0 1 2 3 4", 80)
+    all_text = "\n".join(o for _, o in outputs)
+    _assert_no_forbidden_substrings(all_text)
+    cmds = _cmd_lines(all_text, matching="train_byol.py")
+    assert len(cmds) == 80, f"expected 80 train_byol.py commands (16 configs x 5 folds), got {len(cmds)}"
+    for cmd in cmds:
+        assert "--inductive" in cmd and "--no-precise-bn" in cmd
+        assert "--pool-exclude-name val_idx_f1.npy" in cmd
+    # every fold 0-4 appears exactly 16 times
+    for f in range(5):
+        assert sum(1 for c in cmds if f"--fold {f} " in c) == 16
+
+
+# ── Task 1: the extraction job ──────────────────────────────────────────
+
+EXTRACT_JOB = "byol_hyperparameter_tuning/sbatch_extract_nested_seed2.sh"
+
+
+def test_extract_job_inductive_off_matches_origin_args():
+    """Origin never had DRY_RUN -- compare constructed extract_cv_projections.py
+    args directly, using a fake run dir both scripts can glob identically."""
+    fake_run_dir = REPO_ROOT / "outputs" / "grid_byol" / "byol_runs" / "pd128_qext_v0_wd1e-4_lrconst_99990101_0000"
+    fake_run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        got = _run_dry(JOBS_DIR / EXTRACT_JOB, {"DRY_RUN": "1", "SLURM_ARRAY_TASK_ID": 0})
+        cmd_lines = _cmd_lines(got.stdout, matching="extract_cv_projections.py")
+        assert len(cmd_lines) == 1
+        cmd = cmd_lines[0]
+        assert "--run-dir outputs/grid_byol/byol_runs/pd128_qext_v0_wd1e-4_lrconst_99990101_0000" in cmd
+        assert "--splits-dir outputs/data_splits/2" in cmd
+        assert "--augmentation quart_ext" in cmd
+        assert "--f-label 1.0" in cmd
+        assert "--folds" not in cmd  # origin never passes --folds (defaults to all 5)
+    finally:
+        import shutil
+        shutil.rmtree(fake_run_dir)
+
+
+def test_extract_job_inductive_on_fold0(inductive_sandbox):
+    run_dir = (INDUCTIVE_ROOT / "grid_byol" / "byol_runs" / "pd128_qext_v1_wd1e-4_lrconst"
+               / "data_seed_2" / "training_seed_2")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    got = _run_dry(JOBS_DIR / EXTRACT_JOB, {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": "0", "SLURM_ARRAY_TASK_ID": 0})
+    _assert_no_forbidden_substrings(got.stdout)
+    cmd_lines = _cmd_lines(got.stdout, matching="extract_cv_projections.py")
+    assert len(cmd_lines) == 1
+    assert "--splits-dir outputs/inductive/data_splits/2" in cmd_lines[0]
+    assert "--folds 0" in cmd_lines[0]
+
+
+# ── Task 2: score / select_v1 jobs ──────────────────────────────────────
+
+SCORE_JOB = "byol_hyperparameter_tuning/sbatch_score_nested_seed2.sh"
+SELECT_V1_JOB = "byol_hyperparameter_tuning/sbatch_select_v1_nested_seed2.sh"
+
+
+def test_score_job_inductive_off_matches_origin():
+    """Origin's score/select_v1 job scripts have NO DRY_RUN gate at all --
+    they always execute the wrapped python script for real (score_nested_seed2.py
+    does genuine RF/KNN fitting; select_v1_nested_seed2.py mutates real
+    selection_v1_fold<i>.json files on disk). Running them for a diff
+    would violate "DRY_RUN only, submit nothing", so this checks the
+    literal invocation TEXT origin contains, never executing it."""
+    origin_text = _origin_text(f"jobs/{SCORE_JOB}")
+    assert "python scripts/hyperparameter_sweep/score_nested_seed2.py ${EXTRA_ARGS:-}" in origin_text
+    got = _run_dry(JOBS_DIR / SCORE_JOB, {"DRY_RUN": "1", "SLURM_ARRAY_TASK_ID": 0})
+    assert got.stdout.count("[CMD] python scripts/hyperparameter_sweep/score_nested_seed2.py") == 1
+    assert "--no-reuse" not in got.stdout
+    assert "--sweep-root" not in got.stdout
+
+
+def test_select_v1_job_inductive_off_matches_origin():
+    """Same DRY_RUN-safety note as test_score_job_inductive_off_matches_origin
+    -- never executes origin for real."""
+    origin_text = _origin_text(f"jobs/{SELECT_V1_JOB}")
+    assert "python scripts/hyperparameter_sweep/select_v1_nested_seed2.py ${EXTRA_ARGS:-}" in origin_text
+    got = _run_dry(JOBS_DIR / SELECT_V1_JOB, {"DRY_RUN": "1", "SLURM_ARRAY_TASK_ID": 0})
+    assert got.stdout.count("[CMD] python scripts/hyperparameter_sweep/select_v1_nested_seed2.py") == 1
+    assert "--scoring-dir" not in got.stdout
+
+
+@pytest.mark.parametrize("folds_str", ["0", "0 1 2 3 4"])
+def test_score_and_select_v1_inductive_on(folds_str):
+    got_score = _run_dry(JOBS_DIR / SCORE_JOB, {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": folds_str})
+    got_select = _run_dry(JOBS_DIR / SELECT_V1_JOB, {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": folds_str})
+    _assert_no_forbidden_substrings(got_score.stdout + got_select.stdout)
+    assert "--no-reuse" in got_score.stdout
+    assert "--sweep-root outputs/inductive/grid_byol" in got_score.stdout
+    assert "--out-dir outputs/inductive/grid_byol/selection" in got_score.stdout
+    assert "--scoring-dir outputs/inductive/grid_byol/selection" in got_select.stdout
+    for f in folds_str.split():
+        assert f in got_score.stdout.split("--folds")[1].split("--sweep-root")[0]
+
+
+# ── Task 4: final backbone jobs ──────────────────────────────────────────
+
+LABELFIX_JOB = "byol_hyperparameter_tuning/sbatch_train_final_backbones_nested_seed2_v1_labelfix.sh"
+SW0_JOB = "byol_hyperparameter_tuning/sbatch_train_sw0_nested_seed2_v1.sh"
+
+
+def test_labelfix_job_inductive_off_matches_origin():
+    _assert_dry_run_identical_to_origin(LABELFIX_JOB, f"jobs/{LABELFIX_JOB}",
+                                         task_ids=["0", "1", "13", "64"])
+
+
+def test_sw0_job_inductive_off_matches_origin():
+    _assert_dry_run_identical_to_origin(SW0_JOB, f"jobs/{SW0_JOB}", task_ids=["0", "1", "4"])
+
+
+@pytest.mark.parametrize("folds_str,n_tasks", [("0", 1), ("0 1 2 3 4", 5)])
+def test_final_backbone_jobs_inductive_on(inductive_sandbox, folds_str, n_tasks):
+    splits_dir = INDUCTIVE_ROOT / "data_splits" / "2"
+    for fold in folds_str.split():
+        d = splits_dir / f"cross_val_{fold}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "train_final_idx_f1.npy").touch()
+
+    labelfix_out = _array_output_for_folds(JOBS_DIR / LABELFIX_JOB, folds_str, n_tasks + 1)
+    sw0_out = _array_output_for_folds(JOBS_DIR / SW0_JOB, folds_str, n_tasks + 1)
+    all_text = "\n".join(o for _, o in labelfix_out + sw0_out)
+    _assert_no_forbidden_substrings(all_text)
+
+    labelfix_cmds = _cmd_lines("\n".join(o for _, o in labelfix_out), matching="train_byol.py")
+    sw0_cmds = _cmd_lines("\n".join(o for _, o in sw0_out), matching="train_byol.py")
+    assert len(labelfix_cmds) == n_tasks
+    assert len(sw0_cmds) == n_tasks
+    for cmd in labelfix_cmds + sw0_cmds:
+        assert "--inductive" in cmd and "--no-precise-bn" in cmd
+        assert "--pool-exclude-name earlystop_final_idx_f1.npy" in cmd
+    for cmd in labelfix_cmds:
+        assert "--supervision-weight  0.1" in cmd or "--supervision-weight 0.1" in cmd
+    for cmd in sw0_cmds:
+        assert "--supervision-weight  0.0" in cmd or "--supervision-weight 0.0" in cmd
+    # the (n_tasks+1)-th task (index n_tasks) must be a no-op skip
+    assert "[SKIP]" in labelfix_out[-1][1]
+    assert "[SKIP]" in sw0_out[-1][1]
+
+
+# ── Task 5: classifier grid jobs ────────────────────────────────────────
+
+GRID_HEADS_JOB = "sbatch_grid_heads_nested_seed2_v1_pbn.sh"
+GRID_KNNRF_JOB = "sbatch_grid_knn_rf_nested_seed2_v1_pbn.sh"
+PROD_HEADS_JOB = "sbatch_prod_heads_nested_seed2_v1_pbn.sh"
+PROD_KNNRF_JOB = "sbatch_prod_knn_rf_nested_seed2_v1_pbn.sh"
+
+
+@pytest.mark.parametrize("job,task_ids", [
+    (GRID_HEADS_JOB, ["0"]),
+    (GRID_KNNRF_JOB, ["0", "2", "4"]),
+    (PROD_HEADS_JOB, ["0"]),
+    (PROD_KNNRF_JOB, ["0"]),
+])
+def test_classifier_job_inductive_off_matches_origin(job, task_ids):
+    _assert_dry_run_identical_to_origin(job, f"jobs/{job}", task_ids=task_ids)
+
+
+@pytest.mark.parametrize("job", [GRID_HEADS_JOB, GRID_KNNRF_JOB, PROD_HEADS_JOB, PROD_KNNRF_JOB])
+@pytest.mark.parametrize("folds_str", ["0", "0 1 2 3 4"])
+def test_classifier_job_inductive_on_no_forbidden_paths(inductive_sandbox, job, folds_str):
+    sel_dir = INDUCTIVE_ROOT / "grid_classifiers" / "selection"
+    sel_dir.mkdir(parents=True, exist_ok=True)
+    got = _run_dry(JOBS_DIR / job, {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": folds_str, "SLURM_ARRAY_TASK_ID": 0})
+    combined = got.stdout + got.stderr
+    _assert_no_forbidden_substrings(combined)
+    # PROD_HEADS_JOB/PROD_KNNRF_JOB legitimately error on this minimal
+    # sandbox (no per-group grid_classifiers/selection/selection_<group>_fold0.json
+    # -- only the LI-BYOL grid_byol/selection one this fixture sets up) --
+    # the point here is just confirming every path they DID try to read
+    # resolved under outputs/inductive/, not a full successful run.
+    assert "outputs/inductive/" in combined
+
+
+@pytest.mark.parametrize("job,n_default_tasks", [
+    (GRID_HEADS_JOB, 8), (GRID_KNNRF_JOB, 5), (PROD_HEADS_JOB, 5), (PROD_KNNRF_JOB, 5),
+])
+def test_classifier_job_array_size_matches_fold_count(inductive_sandbox, job, n_default_tasks):
+    """FOLDS="0" must leave exactly 1 real (non-SKIP) task slot out of this
+    job's default array size; every task_id >= 1 is a no-op skip."""
+    sel_dir = INDUCTIVE_ROOT / "grid_classifiers" / "selection"
+    sel_dir.mkdir(parents=True, exist_ok=True)
+    outputs = _array_output_for_folds(JOBS_DIR / job, "0", n_default_tasks)
+    skip_count = sum(1 for _, o in outputs if o.strip().startswith("[SKIP] task"))
+    if job == GRID_HEADS_JOB:
+        # grid_heads loops folds INSIDE each task rather than splitting
+        # folds across the array -- task 0 does real fold-0 work, no
+        # task is ever array-level-skipped for FOLDS="0".
+        assert skip_count == 0
+    else:
+        assert skip_count == n_default_tasks - 1, (
+            f"{job}: expected {n_default_tasks - 1} skipped tasks for FOLDS=0, got {skip_count}")

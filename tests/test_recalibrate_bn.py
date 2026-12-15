@@ -235,3 +235,57 @@ def test_load_pool_dataset_indices_raises_if_nothing_found(tmp_path):
     byol_dir.mkdir(parents=True)
     with pytest.raises(FileNotFoundError):
         rbn.load_pool_dataset_indices(byol_dir)
+
+
+def _make_three_index_files(tmp_path):
+    byol_dir = tmp_path / "data" / "byol"
+    byol_dir.mkdir(parents=True)
+    np.save(byol_dir / "train_index.npy", np.array([1, 2, 3]))
+    np.save(byol_dir / "unlabelled_index.npy", np.array([4, 5]))
+    np.save(byol_dir / "test_index.npy", np.array([6, 7, 8]))
+    return byol_dir
+
+
+def test_load_pool_dataset_indices_has_no_include_test_param_any_more():
+    """--inductive pools are NEVER reconstructed from train/unlabelled/
+    test index files (see resolve_recalibration_pool) -- the include_test
+    toggle this function briefly had is gone; it always reads all three."""
+    import inspect
+    sig = inspect.signature(rbn.load_pool_dataset_indices)
+    assert list(sig.parameters) == ["byol_dir"]
+
+
+def test_resolve_recalibration_pool_non_inductive_matches_load_pool_dataset_indices(tmp_path):
+    """Non-inductive checkpoints (key absent, or explicitly False) behave
+    EXACTLY as before this flag existed: train_index u unlabelled_index u
+    test_index, via load_pool_dataset_indices() -- same function, same
+    three files, nothing read from pretrain_pool_index.npy at all."""
+    byol_dir = _make_three_index_files(tmp_path)
+    expected = sorted(rbn.load_pool_dataset_indices(byol_dir).tolist())
+    for cfg in ({}, {"inductive": False}):
+        pool = rbn.resolve_recalibration_pool(cfg, byol_dir)
+        assert sorted(pool.tolist()) == expected == [1, 2, 3, 4, 5, 6, 7, 8]
+
+
+def test_resolve_recalibration_pool_inductive_reads_pretrain_pool_index_exactly(tmp_path):
+    """--inductive=True must read byol_dir/pretrain_pool_index.npy VERBATIM
+    -- even if its contents disagree with train/unlabelled/test_index.npy
+    (simulating --pool-exclude-file having removed val/earlystop images
+    that are still, correctly, present in train_index.npy for scoring)."""
+    byol_dir = _make_three_index_files(tmp_path)
+    # Deliberately NOT the same as train_index u unlabelled_index u test_index
+    # (which would be [1..8]) -- e.g. images 2 and 5 pool-excluded.
+    np.save(byol_dir / "pretrain_pool_index.npy", np.array([1, 3, 4]))
+
+    pool = rbn.resolve_recalibration_pool({"inductive": True}, byol_dir)
+    assert sorted(pool.tolist()) == [1, 3, 4]
+
+
+def test_resolve_recalibration_pool_inductive_without_saved_pool_file_raises(tmp_path):
+    """Never falls back to rebuilding from train/unlabelled/test_index.npy
+    -- a missing pretrain_pool_index.npy on an inductive checkpoint is a
+    hard error, even though the three index files are right there."""
+    byol_dir = _make_three_index_files(tmp_path)
+    assert not (byol_dir / "pretrain_pool_index.npy").exists()
+    with pytest.raises(FileNotFoundError):
+        rbn.resolve_recalibration_pool({"inductive": True}, byol_dir)

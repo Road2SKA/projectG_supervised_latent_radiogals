@@ -66,13 +66,28 @@ cd "${PROJECT}"
 mkdir -p outputs/logs/nested_v1/grid_knn_rf_pbn
 
 DRY_RUN="${DRY_RUN:-0}"
-FOLD="${SLURM_ARRAY_TASK_ID}"
+INDUCTIVE="${INDUCTIVE:-0}"
+FOLDS="${FOLDS:-0 1 2 3 4}"
+read -ra FOLDS_ARR <<< "${FOLDS}"
+N_FOLDS=${#FOLDS_ARR[@]}
+if [ "${SLURM_ARRAY_TASK_ID}" -ge "${N_FOLDS}" ]; then
+    echo "[SKIP] task ${SLURM_ARRAY_TASK_ID}: >= ${N_FOLDS} folds requested (FOLDS=${FOLDS})"
+    exit 0
+fi
+FOLD="${FOLDS_ARR[$SLURM_ARRAY_TASK_ID]}"
 BYOL_SUBDIR_NAME="byol_preciseBN"
 
-SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
-TUNINGVIEW_ROOT="${PERSIST_DIR}/outputs/grid_byol/tuningview"
-SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
-GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/knn_rf"
+# ── INDUCTIVE switch (outputs/logs/inductive/00_audit.md) ──────────────────
+if [ "${INDUCTIVE}" = "1" ]; then
+    SPLITS_ROOT="${PERSIST_DIR}/outputs/inductive/data_splits/2"
+    SCORING_DIR="${PERSIST_DIR}/outputs/inductive/grid_byol/selection"
+    GRID_DIR="${PERSIST_DIR}/outputs/inductive/grid_classifiers/knn_rf"
+else
+    SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
+    TUNINGVIEW_ROOT="${PERSIST_DIR}/outputs/grid_byol/tuningview"
+    SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
+    GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/knn_rf"
+fi
 SPLITS_DIR="${SPLITS_ROOT}/cross_val_${FOLD}"
 SEED=1
 F_LABEL=1
@@ -83,7 +98,10 @@ mkdir -p "${GRID_DIR}"
 #    Reorg (2026-12-08): flat lookup into grid_byol/tuningview/fold<N>/ --
 #    see that script's comment for why the old sweep-tree glob/
 #    PROD_BACKBONE_DIR special case is gone (tuningview/ already holds
-#    each fold's backbone's data/byol_preciseBN/ arrays too). ─────────────
+#    each fold's backbone's data/byol_preciseBN/ arrays too). INDUCTIVE=1
+#    never uses tuningview -- reads the grid-selected backbone's run dir
+#    DIRECTLY and deterministically instead (see
+#    outputs/logs/inductive/00_audit.md section 3c). ───────────────────────
 SELECTED=$(python3 -c "
 import json
 with open('${SCORING_DIR}/selection_v1_fold${FOLD}.json') as fh:
@@ -93,7 +111,11 @@ if [ -z "${SELECTED}" ]; then
     echo "ERROR: could not read selected_config from ${SCORING_DIR}/selection_v1_fold${FOLD}.json" >&2
     exit 1
 fi
-RUN_DIR="${TUNINGVIEW_ROOT}/fold${FOLD}"
+if [ "${INDUCTIVE}" = "1" ]; then
+    RUN_DIR="${PERSIST_DIR}/outputs/inductive/grid_byol/byol_runs/${SELECTED}/data_seed_2/training_seed_2/cross_val_${FOLD}"
+else
+    RUN_DIR="${TUNINGVIEW_ROOT}/fold${FOLD}"
+fi
 echo "fold ${FOLD}: selected_config=${SELECTED}  run-dir=${RUN_DIR}"
 
 # ── grid definitions (MUST stay in sync with jobs/sbatch_grid_knn_rf_seed1_v2.sh

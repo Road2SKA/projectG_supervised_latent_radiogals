@@ -116,15 +116,40 @@ cd "${PROJECT}"
 mkdir -p outputs/logs/nested_v1/prod_heads_pbn
 
 DRY_RUN="${DRY_RUN:-0}"
-FOLD="${SLURM_ARRAY_TASK_ID}"
+INDUCTIVE="${INDUCTIVE:-0}"
+FOLDS="${FOLDS:-0 1 2 3 4}"
+read -ra FOLDS_ARR <<< "${FOLDS}"
+N_FOLDS=${#FOLDS_ARR[@]}
+if [ "${SLURM_ARRAY_TASK_ID}" -ge "${N_FOLDS}" ]; then
+    echo "[SKIP] task ${SLURM_ARRAY_TASK_ID}: >= ${N_FOLDS} folds requested (FOLDS=${FOLDS})"
+    exit 0
+fi
+FOLD="${FOLDS_ARR[$SLURM_ARRAY_TASK_ID]}"
 BYOL_SUBDIR_NAME="byol_preciseBN"
 
-SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
-GRIDS_DIR="${PERSIST_DIR}/outputs/grid_classifiers/selection"
-HEADS_GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/heads"
-NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/final_byol/byol_runs"
-PROD_DIR="${PERSIST_DIR}/outputs/final_classifiers"
-SPLITS_DIR="${PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
+# ── INDUCTIVE switch (outputs/logs/inductive/00_audit.md). The task-cell
+#    enumeration below is UNCHANGED in both modes -- INDUCTIVE=1 never
+#    trained a backbone for most (task,sw,f) cells (only wsup sw in
+#    {0.0,0.1} @ f=1 exist under outputs/inductive/final_byol/ -- see
+#    jobs/byol_hyperparameter_tuning/sbatch_train_final_backbones_nested_seed2_v1_labelfix.sh
+#    and sbatch_train_sw0_nested_seed2_v1.sh), so every other cell is
+#    skipped by this job's EXISTING "resolved RUN_DIR doesn't exist ->
+#    skip" guard below, with no extra cell-filtering logic needed here. ──
+if [ "${INDUCTIVE}" = "1" ]; then
+    SCORING_DIR="${PERSIST_DIR}/outputs/inductive/grid_byol/selection"
+    GRIDS_DIR="${PERSIST_DIR}/outputs/inductive/grid_classifiers/selection"
+    HEADS_GRID_DIR="${PERSIST_DIR}/outputs/inductive/grid_classifiers/heads"
+    NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/inductive/final_byol/byol_runs"
+    PROD_DIR="${PERSIST_DIR}/outputs/inductive/final_classifiers"
+    SPLITS_DIR="${PERSIST_DIR}/outputs/inductive/data_splits/2/cross_val_${FOLD}"
+else
+    SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
+    GRIDS_DIR="${PERSIST_DIR}/outputs/grid_classifiers/selection"
+    HEADS_GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/heads"
+    NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/final_byol/byol_runs"
+    PROD_DIR="${PERSIST_DIR}/outputs/final_classifiers"
+    SPLITS_DIR="${PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
+fi
 SEED=1
 
 mkdir -p "${PROD_DIR}"

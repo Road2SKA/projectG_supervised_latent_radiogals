@@ -89,8 +89,14 @@ def load_pool_dataset_indices(byol_dir):
     made of: train_index.npy (labelled) u unlabelled_index.npy (only for
     f<1 runs) u test_index.npy (test images always entered the self-
     supervised pool, pixels-only -- see train_byol.py's own "Test images
-    always enter the BYOL training pool" comment). No new images, no
-    labels -- exactly what this checkpoint was already trained on."""
+    enter the BYOL training pool by default" comment). No new images, no
+    labels -- exactly what this checkpoint was already trained on.
+
+    Only valid for NON-inductive checkpoints (see resolve_recalibration_pool
+    below) -- these three index files have no way to represent
+    --pool-exclude-file's val/earlystop exclusions, so an --inductive run's
+    pool is never reconstructed from them; it reads back its own saved
+    pretrain_pool_index.npy instead."""
     parts = []
     for name in ("train_index.npy", "unlabelled_index.npy", "test_index.npy"):
         p = byol_dir / name
@@ -101,6 +107,34 @@ def load_pool_dataset_indices(byol_dir):
             f"No index files found under {byol_dir} -- run the Gap-A index fix "
             "first (jobs/byol_hyperparameter_tuning/sbatch_fix_nested_v1_index_files.sh).")
     return np.unique(np.concatenate(parts))
+
+
+def resolve_recalibration_pool(cfg, byol_dir):
+    """Dataset-level indices to recalibrate BatchNorm over, given this
+    checkpoint's own saved config dict and byol_dir.
+
+    --inductive runs (cfg['inductive'] truthy) read the run's own saved
+    pretrain_pool_index.npy EXACTLY -- NEVER rebuilt from train_index u
+    unlabelled_index u test_index, since that reconstruction has no way to
+    know about --pool-exclude-file's val/earlystop exclusions (those
+    aren't index-file-shaped the way train/unlabelled/test are). Missing
+    pretrain_pool_index.npy is a hard error, not a fallback to rebuilding.
+
+    Non-inductive checkpoints (the key absent entirely -- old checkpoints
+    predating --inductive -- or explicitly False) are unchanged from
+    before this flag existed: train_index u unlabelled_index u
+    test_index, via load_pool_dataset_indices()."""
+    if cfg.get("inductive", False):
+        pool_path = byol_dir / "pretrain_pool_index.npy"
+        if not pool_path.exists():
+            raise FileNotFoundError(
+                f"Checkpoint config says inductive=True but {pool_path} is missing -- "
+                "an inductive run's own saved pretraining pool is required and is "
+                "NEVER reconstructed from train_index/unlabelled_index/test_index "
+                "(those files can't represent --pool-exclude-file's val/earlystop "
+                "exclusions).")
+        return np.load(pool_path)
+    return load_pool_dataset_indices(byol_dir)
 
 
 def recalibrate(model, images, pool_idx, batch_size, device, workers=4):
@@ -177,9 +211,14 @@ def main():
     model.load_state_dict(ckpt["model_state_dict"])
     model = model.to(device)
 
-    pool_idx = load_pool_dataset_indices(byol_dir)
-    print(f"Self-supervised training pool: {len(pool_idx)} images "
-          "(train_index u unlabelled_index u test_index, as applicable)")
+    # Old checkpoints predate --inductive and have no 'inductive' key at all
+    # -- absence means False (unchanged, transductive behaviour).
+    inductive = bool(cfg.get("inductive", False))
+    pool_idx = resolve_recalibration_pool(cfg, byol_dir)
+    _pool_source = "this run's own saved pretrain_pool_index.npy" if inductive \
+        else "train_index u unlabelled_index u test_index, as applicable"
+    print(f"Checkpoint inductive={inductive}. Self-supervised training pool: "
+          f"{len(pool_idx)} images ({_pool_source}).")
 
     images = np.load(args.data_dir / "images_filtered.npy").astype(np.float32) / 255.0
 

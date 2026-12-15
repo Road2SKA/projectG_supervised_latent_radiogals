@@ -47,6 +47,22 @@
 #
 # DRY_RUN=1: print every planned command without running python or
 # touching disk.
+#
+# ── INDUCTIVE / FOLDS switches (outputs/logs/inductive/00_audit.md,
+#    01_pbn_provenance.md) ───────────────────────────────────────────────────
+# INDUCTIVE=0 (default): unchanged from origin/cross_val -- array index IS
+#   the fold number directly (0-4), reads outputs/grid_byol/selection,
+#   writes outputs/final_byol, f<1 FRACTIONS extraction loop runs as before.
+# INDUCTIVE=1: array index i maps to fold=FOLDS_ARR[i] (i >= len(FOLDS) is
+#   a no-op skip); reads outputs/inductive/grid_byol/selection;
+#   --pool-exclude-name earlystop_final_idx_f1.npy and --inductive
+#   --no-precise-bn added to the training command (--no-timestamp/
+#   --cross-val/--fold/--training-seed/--data-seed were ALREADY present,
+#   unchanged); writes outputs/inductive/final_byol. The f<1 FRACTIONS
+#   extraction loop is SKIPPED entirely in this mode -- out of scope for
+#   the inductive f=1 fold-0 chain the audit covers; f=1's own embeddings
+#   (train_byol.py's own end-of-training dump) and the train_index.npy/
+#   test_index.npy copy step below are unaffected and still run.
 
 echo "START: $(date)  TASK_ID=${SLURM_ARRAY_TASK_ID}"
 REPO_ROOT=/users/mbredber/p3_SUPLAT
@@ -55,13 +71,33 @@ cd "${REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"
+INDUCTIVE="${INDUCTIVE:-0}"
+FOLDS="${FOLDS:-0 1 2 3 4}"
+read -ra FOLDS_ARR <<< "${FOLDS}"
+N_FOLDS=${#FOLDS_ARR[@]}
 
-SCORING_DIR="outputs/grid_byol/selection"
-OUTPUT_TREE="outputs/final_byol"
-SPLITS_ROOT="outputs/data_splits/2"
+if [ "${INDUCTIVE}" = "1" ]; then
+    SCORING_DIR="outputs/inductive/grid_byol/selection"
+    OUTPUT_TREE="outputs/inductive/final_byol"
+    SPLITS_ROOT="outputs/inductive/data_splits/2"
+else
+    SCORING_DIR="outputs/grid_byol/selection"
+    OUTPUT_TREE="outputs/final_byol"
+    SPLITS_ROOT="outputs/data_splits/2"
+fi
 FRACTIONS=("0.05" "0.1" "0.25" "0.5")
 
-fold=${SLURM_ARRAY_TASK_ID}
+if [ "${INDUCTIVE}" = "1" ]; then
+    i=${SLURM_ARRAY_TASK_ID}
+    if [ "${i}" -ge "${N_FOLDS}" ]; then
+        echo "[SKIP] task ${i}: >= ${N_FOLDS} folds requested (FOLDS=${FOLDS})"
+        echo "END: $(date)"
+        exit 0
+    fi
+    fold="${FOLDS_ARR[$i]}"
+else
+    fold=${SLURM_ARRAY_TASK_ID}
+fi
 echo "fold=${fold}  sw=0.0  f=1"
 
 # ── This fold's v1-restricted selected config (same resolution as
@@ -130,6 +166,9 @@ TRAIN_CMD=(python scripts/train_byol.py
     --fold                "${fold}"
     "${VIC_FLAGS[@]}"
 )
+if [ "${INDUCTIVE}" = "1" ]; then
+    TRAIN_CMD+=(--inductive --no-precise-bn --pool-exclude-name earlystop_final_idx_f1.npy)
+fi
 
 echo "[CMD] ${TRAIN_CMD[*]}"
 
@@ -156,33 +195,36 @@ if [ "${DRY_RUN}" != "1" ]; then
     cp "${TEST_SRC}" "${BYOL_DIR}/test_index.npy"
 fi
 
-# ── f<1: real extraction, reusing the just-trained checkpoint ─────────────
-CHECKPOINT="${FOLD_DIR}/byol_model_best.pt"
-for F in "${FRACTIONS[@]}"; do
-    DEST_RUN_DIR="${OUTPUT_TREE}/byol_runs/${SELECTED}_sw0.0_f${F}/data_seed_2/training_seed_2"
-    DEST_BYOL_DIR="${DEST_RUN_DIR}/cross_val_${fold}/data/byol"
+# ── f<1: real extraction, reusing the just-trained checkpoint -- SKIPPED
+#    entirely in inductive mode (see header comment). ──────────────────────
+if [ "${INDUCTIVE}" != "1" ]; then
+    CHECKPOINT="${FOLD_DIR}/byol_model_best.pt"
+    for F in "${FRACTIONS[@]}"; do
+        DEST_RUN_DIR="${OUTPUT_TREE}/byol_runs/${SELECTED}_sw0.0_f${F}/data_seed_2/training_seed_2"
+        DEST_BYOL_DIR="${DEST_RUN_DIR}/cross_val_${fold}/data/byol"
 
-    if [ -f "${DEST_BYOL_DIR}/train_index.npy" ]; then
-        echo "[SKIP] fold=${fold} f=${F}: ${DEST_BYOL_DIR}/train_index.npy already exists"
-        continue
-    fi
-
-    EXTRACT_CMD=(python scripts/extract_cv_projections.py
-        --run-dir      "${DEST_RUN_DIR}"
-        --checkpoint   "${CHECKPOINT}"
-        --data-dir     data/preprocessed/lotss
-        --splits-dir   "${SPLITS_ROOT}"
-        --f-label      "${F}"
-        --folds        "${fold}"
-    )
-    echo "[CMD] ${EXTRACT_CMD[*]}"
-    if [ "${DRY_RUN}" != "1" ]; then
-        "${EXTRACT_CMD[@]}"
-        if [ ! -f "${DEST_BYOL_DIR}/train_index.npy" ]; then
-            echo "ERROR: extraction finished but ${DEST_BYOL_DIR}/train_index.npy is missing -- aborting." >&2
-            exit 1
+        if [ -f "${DEST_BYOL_DIR}/train_index.npy" ]; then
+            echo "[SKIP] fold=${fold} f=${F}: ${DEST_BYOL_DIR}/train_index.npy already exists"
+            continue
         fi
-    fi
-done
+
+        EXTRACT_CMD=(python scripts/extract_cv_projections.py
+            --run-dir      "${DEST_RUN_DIR}"
+            --checkpoint   "${CHECKPOINT}"
+            --data-dir     data/preprocessed/lotss
+            --splits-dir   "${SPLITS_ROOT}"
+            --f-label      "${F}"
+            --folds        "${fold}"
+        )
+        echo "[CMD] ${EXTRACT_CMD[*]}"
+        if [ "${DRY_RUN}" != "1" ]; then
+            "${EXTRACT_CMD[@]}"
+            if [ ! -f "${DEST_BYOL_DIR}/train_index.npy" ]; then
+                echo "ERROR: extraction finished but ${DEST_BYOL_DIR}/train_index.npy is missing -- aborting." >&2
+                exit 1
+            fi
+        fi
+    done
+fi
 
 echo "END: $(date)"

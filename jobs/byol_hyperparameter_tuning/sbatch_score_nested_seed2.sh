@@ -24,12 +24,43 @@
 # until the rest of the sweep finishes training. Pass extra CLI args
 # through EXTRA_ARGS, e.g.:
 #   EXTRA_ARGS="--configs pd128_qext_v1_wd1e-3_lrconst" sbatch jobs/byol_hyperparameter_tuning/sbatch_score_nested_seed2.sh
+#
+# DRY_RUN=1: print the score_nested_seed2.py command without running it.
+#
+# ── INDUCTIVE / FOLDS switches (outputs/logs/inductive/00_audit.md) ────────
+# INDUCTIVE=0 (default): unchanged from origin/cross_val -- `python
+#   scripts/hyperparameter_sweep/score_nested_seed2.py ${EXTRA_ARGS:-}`,
+#   every default (--sweep-root outputs/grid_byol, --folds 0..4, reuse ON).
+# INDUCTIVE=1: --no-reuse (the production backbone substitution is invalid
+#   for an inductive sweep -- see score_nested_seed2.py's own --no-reuse
+#   help), --folds $FOLDS, --sweep-root outputs/inductive/grid_byol,
+#   --out-dir outputs/inductive/grid_byol/selection. EXTRA_ARGS still
+#   appended after, so e.g. --configs can still be passed through.
 
 echo "START: $(date)"
 REPO_ROOT=/users/mbredber/p3_SUPLAT
 cd "${REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
-python scripts/hyperparameter_sweep/score_nested_seed2.py ${EXTRA_ARGS:-}
+DRY_RUN="${DRY_RUN:-0}"
+INDUCTIVE="${INDUCTIVE:-0}"
+FOLDS="${FOLDS:-0 1 2 3 4}"
+read -ra FOLDS_ARR <<< "${FOLDS}"
+
+if [ "${INDUCTIVE}" = "1" ]; then
+    CMD=(python scripts/hyperparameter_sweep/score_nested_seed2.py
+        --no-reuse
+        --folds "${FOLDS_ARR[@]}"
+        --sweep-root outputs/inductive/grid_byol
+        --out-dir outputs/inductive/grid_byol/selection
+    )
+else
+    CMD=(python scripts/hyperparameter_sweep/score_nested_seed2.py)
+fi
+
+echo "[CMD] ${CMD[*]} ${EXTRA_ARGS:-}"
+if [ "${DRY_RUN}" != "1" ]; then
+    "${CMD[@]}" ${EXTRA_ARGS:-}
+fi
 
 echo "END: $(date)"

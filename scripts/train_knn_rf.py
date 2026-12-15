@@ -73,6 +73,7 @@ ALLOWED_OUTPUT_SUBDIRS = [
     "grids_seed1", "grids_seed1_test", "grids_seed1_regression", "grids_seed1_v2",
     "production_seed2", "production_seed2_v2",
     "production_nested_seed2", "final_classifiers", "grid_classifiers",
+    "inductive",
 ]
 # Placeholder values for config.json keys build_row_v2() reads unconditionally
 # (not real hyperparameters for KNN/RF) -- see module docstring.

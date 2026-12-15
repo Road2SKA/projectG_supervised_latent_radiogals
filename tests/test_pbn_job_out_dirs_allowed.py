@@ -85,3 +85,30 @@ def test_pbn_job_output_root_is_allowed(script_path):
             f"ALLOWED_OUTPUT_SUBDIRS ({train_head.ALLOWED_OUTPUT_SUBDIRS}) -- every "
             "train_head.py/train_knn_rf.py call this job makes will sys.exit with "
             "'--out-dir must be inside one of [...]' the moment it actually runs.")
+
+
+def test_inductive_is_an_allowed_output_subdir():
+    """outputs/logs/inductive/00_audit.md's inductive-mode plan writes
+    every INDUCTIVE=1 classifier job's GRID_DIR/PROD_DIR under
+    outputs/inductive/{grid_classifiers,final_classifiers}/... -- without
+    "inductive" in this allowlist, every one of those jobs' train_head.py/
+    train_knn_rf.py/train_supervised.py calls would sys.exit immediately."""
+    assert "inductive" in train_head.ALLOWED_OUTPUT_SUBDIRS
+    assert "inductive" in train_knn_rf.ALLOWED_OUTPUT_SUBDIRS
+    assert "inductive" in train_supervised.ALLOWED_OUTPUT_SUBDIRS
+
+
+def test_every_inductive_job_grid_dir_or_prod_dir_resolves_under_inductive():
+    """For every *_pbn.sh job that has an INDUCTIVE=1 branch (grep for the
+    literal switch), the GRID_DIR=/PROD_DIR= assignment inside that branch
+    must itself resolve under outputs/inductive/ -- catches an inductive
+    branch added with the wrong root copy-pasted from the transductive one."""
+    inductive_jobs = [p for p in GUARDED_PBN_SCRIPTS if 'INDUCTIVE="${INDUCTIVE:-0}"' in p.read_text()]
+    assert inductive_jobs, "expected at least one *_pbn.sh job with an INDUCTIVE switch"
+    for script_path in inductive_jobs:
+        text = script_path.read_text()
+        # the inductive branch is the one inside `if [ "${INDUCTIVE}" = "1" ]; then ... fi`
+        assert re.search(r'if \[ "\$\{INDUCTIVE\}" = "1" \].*?outputs/inductive/',
+                          text, re.DOTALL), (
+            f"{script_path.name}: has an INDUCTIVE switch but no GRID_DIR=/PROD_DIR= "
+            "assignment under outputs/inductive/ inside its INDUCTIVE=1 branch")

@@ -18,12 +18,40 @@
 # already-computed lr_encoder_f1_table.csv -- no embeddings are re-read, no
 # classifiers are re-fit. Writes selection_v1_fold<i>.json next to (and
 # without touching) score_nested_seed2.py's own selection_fold<i>.json.
+#
+# DRY_RUN=1: print the select_v1_nested_seed2.py command without running it.
+#
+# ── INDUCTIVE / FOLDS switches (outputs/logs/inductive/00_audit.md) ────────
+# INDUCTIVE=0 (default): unchanged from origin/cross_val -- `python
+#   scripts/hyperparameter_sweep/select_v1_nested_seed2.py ${EXTRA_ARGS:-}`,
+#   default --scoring-dir outputs/grid_byol/selection, every fold present
+#   in that dir's lr_encoder_f1_table.csv.
+# INDUCTIVE=1: --scoring-dir outputs/inductive/grid_byol/selection
+#   (score_nested_seed2.py's own --out-dir above, same INDUCTIVE=1 run),
+#   --folds $FOLDS.
 
 echo "START: $(date)"
 REPO_ROOT=/users/mbredber/p3_SUPLAT
 cd "${REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
-python scripts/hyperparameter_sweep/select_v1_nested_seed2.py ${EXTRA_ARGS:-}
+DRY_RUN="${DRY_RUN:-0}"
+INDUCTIVE="${INDUCTIVE:-0}"
+FOLDS="${FOLDS:-0 1 2 3 4}"
+read -ra FOLDS_ARR <<< "${FOLDS}"
+
+if [ "${INDUCTIVE}" = "1" ]; then
+    CMD=(python scripts/hyperparameter_sweep/select_v1_nested_seed2.py
+        --scoring-dir outputs/inductive/grid_byol/selection
+        --folds "${FOLDS_ARR[@]}"
+    )
+else
+    CMD=(python scripts/hyperparameter_sweep/select_v1_nested_seed2.py)
+fi
+
+echo "[CMD] ${CMD[*]} ${EXTRA_ARGS:-}"
+if [ "${DRY_RUN}" != "1" ]; then
+    "${CMD[@]}" ${EXTRA_ARGS:-}
+fi
 
 echo "END: $(date)"

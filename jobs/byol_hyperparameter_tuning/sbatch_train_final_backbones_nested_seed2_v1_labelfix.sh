@@ -55,6 +55,25 @@
 #
 # DRY_RUN=1: print the planned train_byol.py command (and flag any missing
 # pre-flight file) without running python or touching disk.
+#
+# ── INDUCTIVE / FOLDS switches (outputs/logs/inductive/00_audit.md,
+#    01_pbn_provenance.md) ───────────────────────────────────────────────────
+# INDUCTIVE=0 (default): unchanged from origin/cross_val -- same 65-task
+#   (5 fold x 13 (sw,f)) grid, reads outputs/grid_byol/selection, writes
+#   outputs/final_byol. FOLDS has no effect in this mode.
+# INDUCTIVE=1: restricted to w_sup=0.1, f=1 ONLY (sw_f_idx fixed to the
+#   (sw="0.1", f="1") pair -- SW_VALUES[1]/F_VALUES[1] below, unchanged
+#   values, just no longer swept) -- one array task per fold in FOLDS;
+#   reads outputs/inductive/grid_byol/selection, --pool-exclude-name
+#   earlystop_final_idx_f1.npy (in ADDITION to the existing
+#   --labelled-pool-restrict-file train_final_idx_f1.npy -- the restrict-
+#   file alone only routes earlystop_final through as pixels-only
+#   unlabelled; --pool-exclude-name removes it from the pool entirely, the
+#   stronger inductive guarantee -- see outputs/logs/inductive/00_audit.md's
+#   test_final_case_with_restrict_file_excluding_earlystop_is_6076_minus_its_size),
+#   writes outputs/inductive/final_byol. --inductive/--no-precise-bn added;
+#   --no-timestamp/--cross-val/--fold/--training-seed/--data-seed were
+#   ALREADY present in the un-fixed command, unchanged.
 
 echo "START: $(date)  TASK_ID=${SLURM_ARRAY_TASK_ID}"
 REPO_ROOT=/users/mbredber/p3_SUPLAT
@@ -63,10 +82,20 @@ cd "${REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"
+INDUCTIVE="${INDUCTIVE:-0}"
+FOLDS="${FOLDS:-0 1 2 3 4}"
+read -ra FOLDS_ARR <<< "${FOLDS}"
+N_FOLDS=${#FOLDS_ARR[@]}
 
-SCORING_DIR="outputs/grid_byol/selection"
-OUTPUT_TREE="outputs/final_byol"
-SPLITS_ROOT="outputs/data_splits/2"
+if [ "${INDUCTIVE}" = "1" ]; then
+    SCORING_DIR="outputs/inductive/grid_byol/selection"
+    OUTPUT_TREE="outputs/inductive/final_byol"
+    SPLITS_ROOT="outputs/inductive/data_splits/2"
+else
+    SCORING_DIR="outputs/grid_byol/selection"
+    OUTPUT_TREE="outputs/final_byol"
+    SPLITS_ROOT="outputs/data_splits/2"
+fi
 
 # =============================================================================
 # GRID: 5 folds x 13 (sw, f) pairs -- IDENTICAL to the un-fixed script
@@ -76,8 +105,19 @@ F_VALUES=( "1"    "1"   "1"   "1"  "1"  "0.05" "0.1"  "0.25" "0.5"  "0.05" "0.1"
 N_SW_F=${#SW_VALUES[@]}
 
 i=${SLURM_ARRAY_TASK_ID}
-fold=$(( i / N_SW_F ))
-sw_f_idx=$(( i % N_SW_F ))
+
+if [ "${INDUCTIVE}" = "1" ]; then
+    if [ "${i}" -ge "${N_FOLDS}" ]; then
+        echo "[SKIP] task ${i}: >= ${N_FOLDS} folds requested (FOLDS=${FOLDS})"
+        echo "END: $(date)"
+        exit 0
+    fi
+    fold="${FOLDS_ARR[$i]}"
+    sw_f_idx=1   # SW_VALUES[1]="0.1" F_VALUES[1]="1" -- the only (sw,f) pair run in inductive mode
+else
+    fold=$(( i / N_SW_F ))
+    sw_f_idx=$(( i % N_SW_F ))
+fi
 SW="${SW_VALUES[$sw_f_idx]}"
 F="${F_VALUES[$sw_f_idx]}"
 F_STR="${F%.0}"
@@ -168,6 +208,9 @@ CMD=(python scripts/train_byol.py
     --fold                "${fold}"
     "${VIC_FLAGS[@]}"
 )
+if [ "${INDUCTIVE}" = "1" ]; then
+    CMD+=(--inductive --no-precise-bn --pool-exclude-name earlystop_final_idx_f1.npy)
+fi
 
 echo "[CMD] ${CMD[*]}"
 
