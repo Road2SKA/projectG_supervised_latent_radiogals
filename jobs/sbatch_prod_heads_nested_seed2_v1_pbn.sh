@@ -102,14 +102,17 @@
 # Run `mkdir -p outputs/logs/nested_v1/prod_heads_pbn` before submitting
 # this job -- sbatch does not create missing --output/--error directories.
 
-export PERSIST_DIR=/capstor/store/cscs/ska/sk036/p3_SUPLAT
+# PERSIST_DIR/PROJECT overridable via env (outputs/logs/inductive/
+# 05_incident_grid_byol_deletion.md) so a DRY_RUN test can point this script
+# at a scratch tree instead of the real persist/repo roots. Default unchanged.
+export PERSIST_DIR="${PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
 
 set -euo pipefail
 : "${PERSIST_DIR:?Set PERSIST_DIR}"
 : "${SLURM_ARRAY_TASK_ID:?This script must be submitted as a SLURM array job (--array=0-4)}"
 
 VENV=/users/mbredber/p3_SUPLAT/.venv
-PROJECT=/users/mbredber/p3_SUPLAT
+PROJECT="${PROJECT:-/users/mbredber/p3_SUPLAT}"
 
 source "${VENV}/bin/activate"
 cd "${PROJECT}"

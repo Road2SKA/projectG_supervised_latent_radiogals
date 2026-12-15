@@ -1,10 +1,19 @@
 """DRY_RUN equivalence/invariant tests for every job script touched by the
 inductive-mode-for-nested-CV plan (outputs/logs/inductive/00_audit.md,
-01_pbn_provenance.md, 02_run_order.md). Nothing here ever runs python or
-touches disk beyond writing/removing small fake selection/config JSON
-files this test creates itself under outputs/inductive/ (never under any
-pre-existing outputs/ subtree) -- every job script is invoked with
-DRY_RUN=1 only.
+01_pbn_provenance.md, 02_run_order.md). Nothing here ever runs python, and
+every fake selection/config/splits file a test needs is built under
+tmp_path (NEVER under the real repo's outputs/) -- every job script is
+invoked with DRY_RUN=1 only, with REPO_ROOT and/or PERSIST_DIR overridden
+via env so the script `cd`s into the fake tree instead of the real one.
+
+outputs/logs/inductive/05_incident_grid_byol_deletion.md: an earlier version
+of this file's inductive_sandbox fixture built its fake files under the REAL
+outputs/inductive/grid_byol and its teardown shutil.rmtree()'d that real
+directory wholesale -- deleting outputs/inductive/grid_byol/byol_runs/ (16
+trained inductive-grid runs, ~5 GPU-h) the first time any test using it ran.
+Fixed by moving everything onto tmp_path; see tests/conftest.py's
+session-scoped guard fixture for the backstop that now catches any
+regression of this kind, here or in any other test file.
 
 Two kinds of check, matching the task's own testing requirements:
   1. INDUCTIVE=0, default FOLDS: DRY_RUN output is IDENTICAL to
@@ -29,7 +38,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 JOBS_DIR = REPO_ROOT / "jobs"
-INDUCTIVE_ROOT = REPO_ROOT / "outputs" / "inductive"
 
 FORBIDDEN_SUBSTRINGS = (
     "outputs/grid_byol/", "outputs/final_byol/", "outputs/grid_classifiers/",
@@ -88,19 +96,26 @@ def _assert_dry_run_identical_to_origin(script_relpath, origin_relpath, task_ids
         origin_script.unlink(missing_ok=True)
 
 
-# ── fixtures: minimal fake selection/config files under outputs/inductive/ ──
+# ── fixtures: minimal fake selection/config files under a FAKE repo root ────
+#
+# outputs/logs/inductive/05_incident_grid_byol_deletion.md: this fixture used
+# to build these files under the REAL outputs/inductive/grid_byol and its
+# teardown did shutil.rmtree() on that REAL directory -- which on 2026-12-15
+# deleted outputs/inductive/grid_byol/byol_runs/ (16 trained inductive-grid
+# runs, ~5 GPU-h) the moment any test using this fixture ran. Everything here
+# now lives under tmp_path instead; _run_dry must be called with
+# {"REPO_ROOT": str(repo_root)} so the job script `cd`s into the fake root
+# (every job script's REPO_ROOT is now `${REPO_ROOT:-/users/.../p3_SUPLAT}`,
+# overridable for exactly this reason) rather than the real one.
 
 @pytest.fixture
-def inductive_sandbox():
-    """Creates outputs/inductive/grid_byol/selection/selection_v1_fold<i>.json
+def inductive_sandbox(tmp_path):
+    """Builds outputs/inductive/grid_byol/selection/selection_v1_fold<i>.json
     for i in 0-4 (each pointing at a distinct fake config name so tests can
-    tell folds apart), plus the matching empty run-dir skeletons. Tears
-    down everything it created -- never touches the real
-    outputs/inductive/data_splits symlink."""
-    created_dirs = []
-    sel_dir = INDUCTIVE_ROOT / "grid_byol" / "selection"
-    sel_dir.mkdir(parents=True, exist_ok=True)
-    created_dirs.append(INDUCTIVE_ROOT / "grid_byol")
+    tell folds apart) under a fake repo root (tmp_path). Returns
+    (repo_root, configs_by_fold)."""
+    sel_dir = tmp_path / "outputs" / "inductive" / "grid_byol" / "selection"
+    sel_dir.mkdir(parents=True)
 
     configs_by_fold = {}
     for fold in range(5):
@@ -109,11 +124,7 @@ def inductive_sandbox():
         (sel_dir / f"selection_v1_fold{fold}.json").write_text(
             f'{{"selected_config": "{cfg}"}}')
 
-    yield configs_by_fold
-
-    import shutil
-    for d in created_dirs:
-        shutil.rmtree(d, ignore_errors=True)
+    return tmp_path, configs_by_fold
 
 
 def _array_output_for_folds(script_path, folds_str, n_tasks, extra_env=None):
@@ -184,31 +195,35 @@ def test_grid_job_inductive_on_all_folds():
 EXTRACT_JOB = "byol_hyperparameter_tuning/sbatch_extract_nested_seed2.sh"
 
 
-def test_extract_job_inductive_off_matches_origin_args():
+def test_extract_job_inductive_off_matches_origin_args(tmp_path):
     """Origin never had DRY_RUN -- compare constructed extract_cv_projections.py
-    args directly, using a fake run dir both scripts can glob identically."""
-    fake_run_dir = REPO_ROOT / "outputs" / "grid_byol" / "byol_runs" / "pd128_qext_v0_wd1e-4_lrconst_99990101_0000"
-    fake_run_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        got = _run_dry(JOBS_DIR / EXTRACT_JOB, {"DRY_RUN": "1", "SLURM_ARRAY_TASK_ID": 0})
-        cmd_lines = _cmd_lines(got.stdout, matching="extract_cv_projections.py")
-        assert len(cmd_lines) == 1
-        cmd = cmd_lines[0]
-        assert "--run-dir outputs/grid_byol/byol_runs/pd128_qext_v0_wd1e-4_lrconst_99990101_0000" in cmd
-        assert "--splits-dir outputs/data_splits/2" in cmd
-        assert "--augmentation quart_ext" in cmd
-        assert "--f-label 1.0" in cmd
-        assert "--folds" not in cmd  # origin never passes --folds (defaults to all 5)
-    finally:
-        import shutil
-        shutil.rmtree(fake_run_dir)
+    args directly, using a fake run dir both scripts can glob identically.
+    Built entirely under a fake repo root (tmp_path, via REPO_ROOT env
+    override) -- never under the real outputs/grid_byol/byol_runs (see
+    outputs/logs/inductive/05_incident_grid_byol_deletion.md)."""
+    fake_run_dir = (tmp_path / "outputs" / "grid_byol" / "byol_runs"
+                     / "pd128_qext_v0_wd1e-4_lrconst_99990101_0000")
+    fake_run_dir.mkdir(parents=True)
+    got = _run_dry(JOBS_DIR / EXTRACT_JOB,
+                    {"DRY_RUN": "1", "SLURM_ARRAY_TASK_ID": 0, "REPO_ROOT": str(tmp_path)})
+    cmd_lines = _cmd_lines(got.stdout, matching="extract_cv_projections.py")
+    assert len(cmd_lines) == 1
+    cmd = cmd_lines[0]
+    assert "--run-dir outputs/grid_byol/byol_runs/pd128_qext_v0_wd1e-4_lrconst_99990101_0000" in cmd
+    assert "--splits-dir outputs/data_splits/2" in cmd
+    assert "--augmentation quart_ext" in cmd
+    assert "--f-label 1.0" in cmd
+    assert "--folds" not in cmd  # origin never passes --folds (defaults to all 5)
 
 
 def test_extract_job_inductive_on_fold0(inductive_sandbox):
-    run_dir = (INDUCTIVE_ROOT / "grid_byol" / "byol_runs" / "pd128_qext_v1_wd1e-4_lrconst"
-               / "data_seed_2" / "training_seed_2")
-    run_dir.mkdir(parents=True, exist_ok=True)
-    got = _run_dry(JOBS_DIR / EXTRACT_JOB, {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": "0", "SLURM_ARRAY_TASK_ID": 0})
+    repo_root, _ = inductive_sandbox
+    run_dir = (repo_root / "outputs" / "inductive" / "grid_byol" / "byol_runs"
+               / "pd128_qext_v1_wd1e-4_lrconst" / "data_seed_2" / "training_seed_2")
+    run_dir.mkdir(parents=True)
+    got = _run_dry(JOBS_DIR / EXTRACT_JOB,
+                    {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": "0", "SLURM_ARRAY_TASK_ID": 0,
+                     "REPO_ROOT": str(repo_root)})
     _assert_no_forbidden_substrings(got.stdout)
     cmd_lines = _cmd_lines(got.stdout, matching="extract_cv_projections.py")
     assert len(cmd_lines) == 1
@@ -277,14 +292,16 @@ def test_sw0_job_inductive_off_matches_origin():
 
 @pytest.mark.parametrize("folds_str,n_tasks", [("0", 1), ("0 1 2 3 4", 5)])
 def test_final_backbone_jobs_inductive_on(inductive_sandbox, folds_str, n_tasks):
-    splits_dir = INDUCTIVE_ROOT / "data_splits" / "2"
+    repo_root, _ = inductive_sandbox
+    splits_dir = repo_root / "outputs" / "inductive" / "data_splits" / "2"
     for fold in folds_str.split():
         d = splits_dir / f"cross_val_{fold}"
         d.mkdir(parents=True, exist_ok=True)
         (d / "train_final_idx_f1.npy").touch()
 
-    labelfix_out = _array_output_for_folds(JOBS_DIR / LABELFIX_JOB, folds_str, n_tasks + 1)
-    sw0_out = _array_output_for_folds(JOBS_DIR / SW0_JOB, folds_str, n_tasks + 1)
+    env = {"REPO_ROOT": str(repo_root), "PERSIST_DIR": str(repo_root)}
+    labelfix_out = _array_output_for_folds(JOBS_DIR / LABELFIX_JOB, folds_str, n_tasks + 1, extra_env=env)
+    sw0_out = _array_output_for_folds(JOBS_DIR / SW0_JOB, folds_str, n_tasks + 1, extra_env=env)
     all_text = "\n".join(o for _, o in labelfix_out + sw0_out)
     _assert_no_forbidden_substrings(all_text)
 
@@ -325,9 +342,11 @@ def test_classifier_job_inductive_off_matches_origin(job, task_ids):
 @pytest.mark.parametrize("job", [GRID_HEADS_JOB, GRID_KNNRF_JOB, PROD_HEADS_JOB, PROD_KNNRF_JOB])
 @pytest.mark.parametrize("folds_str", ["0", "0 1 2 3 4"])
 def test_classifier_job_inductive_on_no_forbidden_paths(inductive_sandbox, job, folds_str):
-    sel_dir = INDUCTIVE_ROOT / "grid_classifiers" / "selection"
+    repo_root, _ = inductive_sandbox
+    sel_dir = repo_root / "outputs" / "inductive" / "grid_classifiers" / "selection"
     sel_dir.mkdir(parents=True, exist_ok=True)
-    got = _run_dry(JOBS_DIR / job, {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": folds_str, "SLURM_ARRAY_TASK_ID": 0})
+    got = _run_dry(JOBS_DIR / job, {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": folds_str,
+                                      "SLURM_ARRAY_TASK_ID": 0, "PERSIST_DIR": str(repo_root)})
     combined = got.stdout + got.stderr
     _assert_no_forbidden_substrings(combined)
     # PROD_HEADS_JOB/PROD_KNNRF_JOB legitimately error on this minimal
@@ -344,9 +363,11 @@ def test_classifier_job_inductive_on_no_forbidden_paths(inductive_sandbox, job, 
 def test_classifier_job_array_size_matches_fold_count(inductive_sandbox, job, n_default_tasks):
     """FOLDS="0" must leave exactly 1 real (non-SKIP) task slot out of this
     job's default array size; every task_id >= 1 is a no-op skip."""
-    sel_dir = INDUCTIVE_ROOT / "grid_classifiers" / "selection"
+    repo_root, _ = inductive_sandbox
+    sel_dir = repo_root / "outputs" / "inductive" / "grid_classifiers" / "selection"
     sel_dir.mkdir(parents=True, exist_ok=True)
-    outputs = _array_output_for_folds(JOBS_DIR / job, "0", n_default_tasks)
+    outputs = _array_output_for_folds(JOBS_DIR / job, "0", n_default_tasks,
+                                       extra_env={"PERSIST_DIR": str(repo_root)})
     skip_count = sum(1 for _, o in outputs if o.strip().startswith("[SKIP] task"))
     if job == GRID_HEADS_JOB:
         # grid_heads loops folds INSIDE each task rather than splitting

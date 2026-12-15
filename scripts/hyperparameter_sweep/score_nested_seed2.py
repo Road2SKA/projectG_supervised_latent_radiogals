@@ -102,9 +102,17 @@ LR_C = 1.0
 
 PERSIST_DIR = Path("/capstor/store/cscs/ska/sk036/p3_SUPLAT")
 REUSED_RUN_NAME = "pd128_qext_v1_wd1e-3_lrconst"
+
+# The seeds every nested-CV sweep/final-backbone job in this chain trains
+# with (--training-seed 2 --data-seed 2, transductive and inductive alike)
+# -- single source of truth, so a --no-timestamp run dir's
+# data_seed_<N>/training_seed_<N> segment is only ever spelled out once.
+DATA_SEED = 2
+TRAINING_SEED = 2
+
 PROD_BACKBONE_DIR = (PERSIST_DIR / "outputs" / "byol_runs"
                       / "pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1"
-                      / "data_seed_2" / "training_seed_2")
+                      / f"data_seed_{DATA_SEED}" / f"training_seed_{TRAINING_SEED}")
 
 TIE_TOLERANCE = 0.01  # same rule/tolerance as summarise_grid_seed1.py's select_for_group()
 
@@ -148,7 +156,7 @@ TIE_BREAK_RULE_DESC = (
 
 
 def resolve_run_dir(run_name, runs_root, no_reuse=False):
-    """Path to the run's training_seed_2 dir, or None if not found.
+    """Path to the run's training_seed_<N> dir, or None if not found.
 
     no_reuse=True disables the PROD_BACKBONE_DIR substitution for
     REUSED_RUN_NAME entirely -- every run_name (including REUSED_RUN_NAME)
@@ -166,10 +174,22 @@ def resolve_run_dir(run_name, runs_root, no_reuse=False):
     if candidates:
         return candidates[0]
     # --no-timestamp runs (e.g. an inductive sweep) have no trailing
-    # "_<timestamp>" suffix to glob for -- the run dir name is run_name
-    # itself.
-    direct = runs_root / run_name
+    # "_<timestamp>" suffix to glob for -- the run dir is
+    # runs_root/run_name/data_seed_<N>/training_seed_<N> directly (train_byol.py's
+    # own --no-timestamp OUTPUT_DIR convention -- NOT runs_root/run_name,
+    # which is missing the data_seed_<N>/training_seed_<N> nesting train_byol.py
+    # always adds regardless of --no-timestamp; this previously made every
+    # --no-timestamp config resolve to None here, silently [SKIP]ping an
+    # entire inductive sweep -- see outputs/logs/inductive/04_stage3_bugfix.md).
+    direct = runs_root / run_name / f"data_seed_{DATA_SEED}" / f"training_seed_{TRAINING_SEED}"
     return direct if direct.is_dir() else None
+
+
+def _no_timestamp_candidate_path(run_name, runs_root):
+    """The exact --no-timestamp path resolve_run_dir() checks, for [SKIP]
+    messages -- so a missing run dir prints the real path that was missing
+    instead of making the reader re-derive it."""
+    return runs_root / run_name / f"data_seed_{DATA_SEED}" / f"training_seed_{TRAINING_SEED}"
 
 
 def fold_is_ready(run_dir, fold):
@@ -265,6 +285,15 @@ def parse_args():
                           "transductive train+test pool, never a valid substitute here.")
     ap.add_argument("--configs", nargs="+", default=None,
                      help="restrict to these run_names (default: all 32)")
+    ap.add_argument("--expect-configs", type=int, default=None,
+                     help="Fail loudly (exit 1, after still writing whatever WAS scored) if, "
+                          "for any one of --folds, fewer than this many configs ended up "
+                          "scored (i.e. present in lr_encoder_f1_table.csv for that fold). "
+                          "Default None: unchanged transductive behaviour (a partially-"
+                          "scored sweep is expected mid-run, not an error) -- the inductive "
+                          "sweep job passes --expect-configs 16 (all 16 v1 configs must "
+                          "resolve) so a resolution bug silently producing a header-only "
+                          "CSV fails the job instead of fold 0 quietly scoring 0 configs.")
     return ap.parse_args()
 
 
@@ -289,12 +318,17 @@ def main():
     for run_name, cfg in sorted(configs.items()):
         run_dir = resolve_run_dir(run_name, runs_root, no_reuse=args.no_reuse)
         if run_dir is None:
-            print(f"[SKIP] {run_name}: no run directory found")
+            glob_pattern = runs_root / f"{run_name}_*"
+            no_ts_path = _no_timestamp_candidate_path(run_name, runs_root)
+            print(f"[SKIP] {run_name}: no run directory found "
+                  f"(checked glob {glob_pattern} and direct path {no_ts_path})")
             continue
 
         for fold in args.folds:
             if not fold_is_ready(run_dir, fold):
-                print(f"[SKIP] {run_name} fold {fold}: data/byol/ extraction incomplete")
+                byol_dir = run_dir / f"cross_val_{fold}" / "data" / "byol"
+                print(f"[SKIP] {run_name} fold {fold}: data/byol/ extraction incomplete "
+                      f"(checked {byol_dir})")
                 continue
 
             for embedding_kind in ("encoder", "projection"):
@@ -367,6 +401,25 @@ def main():
             json.dump(selection, fh, indent=2)
         print(f"Wrote {sel_path}  (best={best_f1:.4f}  tied={len(tied_names)}  "
               f"selected={selected_name}  production_tied={selection['production_is_tied']})")
+
+    # ── --expect-configs: fail loudly instead of silently on a resolution
+    #    bug that leaves every config [SKIP]ped (outputs/logs/inductive/
+    #    04_stage3_bugfix.md) -- everything above has ALREADY been written
+    #    (whatever partial/empty result that is), so this is reported, not
+    #    hidden, either way; --expect-configs only decides the exit code. ──
+    if args.expect_configs is not None:
+        shortfalls = []
+        for fold in args.folds:
+            n_scored = sum(1 for f1s in lr_encoder_f1.values() if fold in f1s)
+            if n_scored < args.expect_configs:
+                shortfalls.append((fold, n_scored))
+        if shortfalls:
+            for fold, n_scored in shortfalls:
+                print(f"ERROR: fold {fold}: only {n_scored}/{args.expect_configs} "
+                      f"expected configs were scored.", file=sys.stderr)
+            sys.exit(f"ERROR: --expect-configs {args.expect_configs} not met for "
+                      f"{len(shortfalls)} fold(s) -- see [SKIP] lines above for why each "
+                      "missing config's run directory/extraction wasn't found.")
 
 
 if __name__ == "__main__":

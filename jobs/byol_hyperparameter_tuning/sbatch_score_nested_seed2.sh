@@ -34,11 +34,17 @@
 # INDUCTIVE=1: --no-reuse (the production backbone substitution is invalid
 #   for an inductive sweep -- see score_nested_seed2.py's own --no-reuse
 #   help), --folds $FOLDS, --sweep-root outputs/inductive/grid_byol,
-#   --out-dir outputs/inductive/grid_byol/selection. EXTRA_ARGS still
+#   --out-dir outputs/inductive/grid_byol/selection, --expect-configs 16
+#   (all 16 v1 configs must resolve and score for every requested fold --
+#   exits non-zero otherwise instead of silently writing a header-only
+#   CSV, see outputs/logs/inductive/04_stage3_bugfix.md). EXTRA_ARGS still
 #   appended after, so e.g. --configs can still be passed through.
 
 echo "START: $(date)"
-REPO_ROOT=/users/mbredber/p3_SUPLAT
+# REPO_ROOT overridable via env (outputs/logs/inductive/
+# 05_incident_grid_byol_deletion.md) so a DRY_RUN test can point this script
+# at a scratch tree instead of the real repo root. Default unchanged.
+REPO_ROOT="${REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
 cd "${REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
@@ -53,6 +59,7 @@ if [ "${INDUCTIVE}" = "1" ]; then
         --folds "${FOLDS_ARR[@]}"
         --sweep-root outputs/inductive/grid_byol
         --out-dir outputs/inductive/grid_byol/selection
+        --expect-configs 16
     )
 else
     CMD=(python scripts/hyperparameter_sweep/score_nested_seed2.py)

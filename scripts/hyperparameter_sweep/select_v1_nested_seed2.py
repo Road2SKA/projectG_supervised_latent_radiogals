@@ -90,11 +90,15 @@ def main():
     if args.folds is not None:
         folds = args.folds
 
+    failed_folds = []
     for fold in folds:
         available = {name: f1s[fold] for name, f1s in table.items()
                      if name in v1_configs and fold in f1s}
         if not available:
-            print(f"[WARN] fold {fold}: no v1 configs available — skipping selection_v1_fold{fold}.json")
+            print(f"[WARN] fold {fold}: no v1 configs available — skipping selection_v1_fold{fold}.json "
+                  f"(lr_encoder_f1_table.csv has no fold_{fold} entry for any of the 16 v1 configs -- "
+                  "check score_nested_seed2.py's own [SKIP] output for why)")
+            failed_folds.append(fold)
             continue
 
         best_f1 = max(available.values())
@@ -127,6 +131,16 @@ def main():
         print(f"Wrote {sel_path}  (best={best_f1:.4f}  tied={len(tied_names)}  "
               f"selected={selected_name}  production_tied={selection['production_is_tied']}  "
               f"production_selected={selection['production_is_selected']})")
+
+    # ── fail loudly instead of silently (outputs/logs/inductive/
+    #    04_stage3_bugfix.md) -- a requested fold with no selection file
+    #    written must not exit 0; downstream stages (5, 8) need
+    #    selection_v1_fold<i>.json to exist and will fail confusingly on a
+    #    missing-file error otherwise, with no indication the REAL failure
+    #    happened here. ─────────────────────────────────────────────────────
+    if failed_folds:
+        sys.exit(f"ERROR: {len(failed_folds)} requested fold(s) got no selection_v1_fold<i>.json: "
+                  f"{failed_folds} -- see [WARN] lines above.")
 
 
 if __name__ == "__main__":

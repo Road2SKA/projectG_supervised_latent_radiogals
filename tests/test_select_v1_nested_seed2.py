@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts" / "hyperparameter_sweep"))
 import select_v1_nested_seed2 as m  # noqa: E402
 import score_nested_seed2 as sm  # noqa: E402
@@ -90,3 +92,42 @@ def test_end_to_end_writes_only_v1_selection_files_and_preserves_existing(tmp_pa
     assert new_selection["n_configs_available"] == 16
     assert new_selection["selected_config"] in v1_names
     assert new_selection["selected_config"] != v0_name
+
+
+def test_main_exits_nonzero_when_a_requested_fold_has_no_v1_configs(tmp_path):
+    """outputs/logs/inductive/04_stage3_bugfix.md: a requested fold with
+    zero scored v1 configs available (e.g. upstream score_nested_seed2.py
+    silently [SKIP]ped everything due to the resolve_run_dir bug) must make
+    main() exit non-zero, not print a [WARN] and exit 0 -- downstream
+    stages 5/8 need selection_v1_fold<i>.json to exist, and would
+    otherwise fail on a confusing missing-file error with no indication
+    the REAL failure happened here."""
+    scoring_dir = tmp_path
+    (scoring_dir / "lr_encoder_f1_table.csv").write_text("run_name,fold_0\n")  # header only, zero rows
+
+    sys.argv = ["select_v1_nested_seed2.py", "--scoring-dir", str(scoring_dir), "--folds", "0"]
+    with pytest.raises(SystemExit) as exc_info:
+        m.main()
+    assert exc_info.value.code != 0
+    assert not (scoring_dir / "selection_v1_fold0.json").exists()
+
+
+def test_main_still_writes_selection_files_for_folds_that_do_have_data(tmp_path):
+    """A mix of one good fold and one empty fold: the good fold's
+    selection_v1_fold<i>.json must still be written (failing loudly is
+    about the exit code, not suppressing the work that DID succeed), and
+    main() must still exit non-zero overall."""
+    scoring_dir = tmp_path
+    configs = sm.all_configs()
+    v1_names = [n for n, c in configs.items() if c["vic"]]
+
+    header = "run_name,fold_0,fold_1\n"
+    rows = [f"{name},{0.5 + i * 0.001},\n" for i, name in enumerate(v1_names)]  # fold_1 empty for everyone
+    (scoring_dir / "lr_encoder_f1_table.csv").write_text(header + "".join(rows))
+
+    sys.argv = ["select_v1_nested_seed2.py", "--scoring-dir", str(scoring_dir), "--folds", "0", "1"]
+    with pytest.raises(SystemExit) as exc_info:
+        m.main()
+    assert exc_info.value.code != 0
+    assert (scoring_dir / "selection_v1_fold0.json").exists()
+    assert not (scoring_dir / "selection_v1_fold1.json").exists()
