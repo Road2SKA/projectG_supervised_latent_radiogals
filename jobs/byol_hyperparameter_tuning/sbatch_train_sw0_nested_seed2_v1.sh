@@ -65,12 +65,12 @@
 #   test_index.npy copy step below are unaffected and still run.
 
 echo "START: $(date)  TASK_ID=${SLURM_ARRAY_TASK_ID}"
-# REPO_ROOT/PERSIST_DIR overridable via env (outputs/logs/inductive/
+# SUPLAT_REPO_ROOT/SUPLAT_PERSIST_DIR overridable via env (outputs/logs/inductive/
 # 05_incident_grid_byol_deletion.md) so a DRY_RUN test can point this script
 # at a scratch tree instead of the real repo/persist roots. Default unchanged.
-REPO_ROOT="${REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
-PERSIST_DIR="${PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
-cd "${REPO_ROOT}"
+SUPLAT_REPO_ROOT="${SUPLAT_REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
+SUPLAT_PERSIST_DIR="${SUPLAT_PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
+cd "${SUPLAT_REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"

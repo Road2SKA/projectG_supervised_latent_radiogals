@@ -22,7 +22,7 @@
 # Path note: --output-dir is "outputs/<name>", so SPLITS_DIR inside
 # train_byol.py resolves to OUTPUT_BASE.parent/data_splits/<seed> =
 # outputs/data_splits/2 — the SAME directory (via the outputs/ symlink to
-# $PERSIST_DIR/outputs) that already holds the seed-2 outer-fold splits and
+# $SUPLAT_PERSIST_DIR/outputs) that already holds the seed-2 outer-fold splits and
 # the inner val splits made by sbatch_make_val_split_seed2.sh. This is
 # intentional: every seed-2 sweep must share the same 5 outer folds. Each
 # task unconditionally re-saves train_idx.npy/test_idx.npy/
@@ -69,13 +69,13 @@
 #   "cross_val_0" -- every fold-dependent path is built from ${fold}.
 
 echo "START: $(date)  TASK_ID=${SLURM_ARRAY_TASK_ID}"
-# REPO_ROOT/PERSIST_DIR are overridable via env (outputs/logs/inductive/
+# SUPLAT_REPO_ROOT/SUPLAT_PERSIST_DIR are overridable via env (outputs/logs/inductive/
 # 05_incident_grid_byol_deletion.md) so a DRY_RUN test can point this script
 # at a scratch tree instead of the real repo/persist roots. Default is
 # unchanged for a real sbatch submission.
-REPO_ROOT="${REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
-PERSIST_DIR="${PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
-cd "${REPO_ROOT}"
+SUPLAT_REPO_ROOT="${SUPLAT_REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
+SUPLAT_PERSIST_DIR="${SUPLAT_PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
+cd "${SUPLAT_REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"
@@ -215,13 +215,13 @@ else
     # =========================================================================
     # REUSE CHECK — pd128_qext_v1_wd1e-3_lrconst at sw=0/f=1 is already trained
     # as the production seed-2 backbone (jobs/sbatch_byol_cv5.sh, array index 0):
-    #   $PERSIST_DIR/outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2/
+    #   $SUPLAT_PERSIST_DIR/outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2/
     # Same model-type/projector/projection-dim/augmentation/vicreg/weight-decay/
     # lr-schedule/ema/weighting/batch-size/epochs/lr/training-seed/data-seed/
     # supervision-weight/f-label as what this script would submit for that
     # config — reuse it instead of retraining.
     # =========================================================================
-    PROD_BACKBONE_DIR="${PERSIST_DIR}/outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2"
+    PROD_BACKBONE_DIR="${SUPLAT_PERSIST_DIR}/outputs/byol_runs/pd128_qext_v1_wd1e-3_lrconst_sw0.0_f1/data_seed_2/training_seed_2"
 
     if [ "${RUN_NAME}" = "pd128_qext_v1_wd1e-3_lrconst" ] && [ -f "${PROD_BACKBONE_DIR}/cv_summary.json" ]; then
         echo "[REUSE] ${RUN_NAME}: matches existing production sw0 backbone — skipping training"

@@ -3,8 +3,11 @@ inductive-mode-for-nested-CV plan (outputs/logs/inductive/00_audit.md,
 01_pbn_provenance.md, 02_run_order.md). Nothing here ever runs python, and
 every fake selection/config/splits file a test needs is built under
 tmp_path (NEVER under the real repo's outputs/) -- every job script is
-invoked with DRY_RUN=1 only, with REPO_ROOT and/or PERSIST_DIR overridden
-via env so the script `cd`s into the fake tree instead of the real one.
+invoked with DRY_RUN=1 only, with SUPLAT_REPO_ROOT and/or SUPLAT_PERSIST_DIR
+overridden via env so the script `cd`s into the fake tree instead of the
+real one. (Renamed 2026-12-16 from REPO_ROOT/PERSIST_DIR/PROJECT after jobs
+5648469/5648470 failed on the login node's own generic $PROJECT leaking in
+via --export=ALL -- see test_legacy_generic_env_names_are_ignored below.)
 
 outputs/logs/inductive/05_incident_grid_byol_deletion.md: an earlier version
 of this file's inductive_sandbox fixture built its fake files under the REAL
@@ -104,9 +107,10 @@ def _assert_dry_run_identical_to_origin(script_relpath, origin_relpath, task_ids
 # deleted outputs/inductive/grid_byol/byol_runs/ (16 trained inductive-grid
 # runs, ~5 GPU-h) the moment any test using this fixture ran. Everything here
 # now lives under tmp_path instead; _run_dry must be called with
-# {"REPO_ROOT": str(repo_root)} so the job script `cd`s into the fake root
-# (every job script's REPO_ROOT is now `${REPO_ROOT:-/users/.../p3_SUPLAT}`,
-# overridable for exactly this reason) rather than the real one.
+# {"SUPLAT_REPO_ROOT": str(repo_root)} so the job script `cd`s into the fake
+# root (every job script's repo root is now
+# `${SUPLAT_REPO_ROOT:-/users/.../p3_SUPLAT}`, overridable for exactly this
+# reason) rather than the real one.
 
 @pytest.fixture
 def inductive_sandbox(tmp_path):
@@ -205,7 +209,7 @@ def test_extract_job_inductive_off_matches_origin_args(tmp_path):
                      / "pd128_qext_v0_wd1e-4_lrconst_99990101_0000")
     fake_run_dir.mkdir(parents=True)
     got = _run_dry(JOBS_DIR / EXTRACT_JOB,
-                    {"DRY_RUN": "1", "SLURM_ARRAY_TASK_ID": 0, "REPO_ROOT": str(tmp_path)})
+                    {"DRY_RUN": "1", "SLURM_ARRAY_TASK_ID": 0, "SUPLAT_REPO_ROOT": str(tmp_path)})
     cmd_lines = _cmd_lines(got.stdout, matching="extract_cv_projections.py")
     assert len(cmd_lines) == 1
     cmd = cmd_lines[0]
@@ -223,7 +227,7 @@ def test_extract_job_inductive_on_fold0(inductive_sandbox):
     run_dir.mkdir(parents=True)
     got = _run_dry(JOBS_DIR / EXTRACT_JOB,
                     {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": "0", "SLURM_ARRAY_TASK_ID": 0,
-                     "REPO_ROOT": str(repo_root)})
+                     "SUPLAT_REPO_ROOT": str(repo_root)})
     _assert_no_forbidden_substrings(got.stdout)
     cmd_lines = _cmd_lines(got.stdout, matching="extract_cv_projections.py")
     assert len(cmd_lines) == 1
@@ -299,7 +303,7 @@ def test_final_backbone_jobs_inductive_on(inductive_sandbox, folds_str, n_tasks)
         d.mkdir(parents=True, exist_ok=True)
         (d / "train_final_idx_f1.npy").touch()
 
-    env = {"REPO_ROOT": str(repo_root), "PERSIST_DIR": str(repo_root)}
+    env = {"SUPLAT_REPO_ROOT": str(repo_root), "SUPLAT_PERSIST_DIR": str(repo_root)}
     labelfix_out = _array_output_for_folds(JOBS_DIR / LABELFIX_JOB, folds_str, n_tasks + 1, extra_env=env)
     sw0_out = _array_output_for_folds(JOBS_DIR / SW0_JOB, folds_str, n_tasks + 1, extra_env=env)
     all_text = "\n".join(o for _, o in labelfix_out + sw0_out)
@@ -346,7 +350,7 @@ def test_classifier_job_inductive_on_no_forbidden_paths(inductive_sandbox, job, 
     sel_dir = repo_root / "outputs" / "inductive" / "grid_classifiers" / "selection"
     sel_dir.mkdir(parents=True, exist_ok=True)
     got = _run_dry(JOBS_DIR / job, {"DRY_RUN": "1", "INDUCTIVE": "1", "FOLDS": folds_str,
-                                      "SLURM_ARRAY_TASK_ID": 0, "PERSIST_DIR": str(repo_root)})
+                                      "SLURM_ARRAY_TASK_ID": 0, "SUPLAT_PERSIST_DIR": str(repo_root)})
     combined = got.stdout + got.stderr
     _assert_no_forbidden_substrings(combined)
     # PROD_HEADS_JOB/PROD_KNNRF_JOB legitimately error on this minimal
@@ -367,7 +371,7 @@ def test_classifier_job_array_size_matches_fold_count(inductive_sandbox, job, n_
     sel_dir = repo_root / "outputs" / "inductive" / "grid_classifiers" / "selection"
     sel_dir.mkdir(parents=True, exist_ok=True)
     outputs = _array_output_for_folds(JOBS_DIR / job, "0", n_default_tasks,
-                                       extra_env={"PERSIST_DIR": str(repo_root)})
+                                       extra_env={"SUPLAT_PERSIST_DIR": str(repo_root)})
     skip_count = sum(1 for _, o in outputs if o.strip().startswith("[SKIP] task"))
     if job == GRID_HEADS_JOB:
         # grid_heads loops folds INSIDE each task rather than splitting
@@ -377,3 +381,86 @@ def test_classifier_job_array_size_matches_fold_count(inductive_sandbox, job, n_
     else:
         assert skip_count == n_default_tasks - 1, (
             f"{job}: expected {n_default_tasks - 1} skipped tasks for FOLDS=0, got {skip_count}")
+
+
+# ── Regression test: jobs 5648469/5648470 (outputs/logs/inductive/
+#    06_grid_classifiers/*.out) -- the cluster's own login/batch environment
+#    sets its OWN generic $PROJECT (/capstor/store/cscs/ska/sk036, NOT the
+#    repo) and, coincidentally, a $PERSIST_DIR that happens to already match
+#    this repo's default. With the job scripts' old
+#    ${PROJECT:-default}/${REPO_ROOT:-default}/${PERSIST_DIR:-default}
+#    fallback pattern, --export=ALL let that ambient $PROJECT silently win
+#    over the hardcoded default, so `cd "${PROJECT}"` landed in
+#    /capstor/store/cscs/ska/sk036 instead of the repo and
+#    `python scripts/train_knn_rf.py` died with "can't open file
+#    scripts/train_knn_rf.py". Fixed by renaming every such var to
+#    SUPLAT_REPO_ROOT/SUPLAT_PERSIST_DIR -- names the cluster does not set --
+#    everywhere a script read PROJECT/REPO_ROOT/PERSIST_DIR from env. These
+#    tests poison the OLD generic names with a real, existing-but-wrong
+#    directory (/tmp -- not a nonexistent path, so a script that still read
+#    them would actually `cd` there and diverge) and assert DRY_RUN output
+#    is byte-identical (mod timestamps) to an unpoisoned run. ──────────────
+
+BOGUS_LEGACY_ENV = {
+    "PROJECT": "/tmp",
+    "REPO_ROOT": "/tmp",
+    "PERSIST_DIR": "/tmp",
+}
+
+
+def _run_dry_no_suplat_override(script_path, env_overrides, timeout=90):
+    """Like _run_dry, but also strips any ambient SUPLAT_REPO_ROOT/
+    SUPLAT_PERSIST_DIR the calling shell happens to export, so the
+    comparison below is against the script's own hardcoded defaults, not
+    whatever this particular test session's environment carries."""
+    env = dict(os.environ)
+    env.pop("SUPLAT_REPO_ROOT", None)
+    env.pop("SUPLAT_PERSIST_DIR", None)
+    env.update({k: str(v) for k, v in env_overrides.items()})
+    result = subprocess.run(
+        ["bash", str(script_path)], cwd=REPO_ROOT, env=env,
+        capture_output=True, text=True, timeout=timeout,
+    )
+    return result
+
+
+LEGACY_IMMUNE_CASES = [
+    (GRID_JOB,        {"SLURM_ARRAY_TASK_ID": "6"},  "grid_byol[task6-reuse-check]"),
+    (EXTRACT_JOB,      {"SLURM_ARRAY_TASK_ID": "0"},  "extract[task0]"),
+    (SCORE_JOB,        {},                            "score"),
+    (SELECT_V1_JOB,    {},                            "select_v1"),
+    (LABELFIX_JOB,     {"SLURM_ARRAY_TASK_ID": "0"},  "labelfix[task0]"),
+    (SW0_JOB,          {"SLURM_ARRAY_TASK_ID": "0"},  "sw0[task0]"),
+    (GRID_HEADS_JOB,   {"SLURM_ARRAY_TASK_ID": "0"},  "grid_heads[task0]"),
+    (GRID_KNNRF_JOB,   {"SLURM_ARRAY_TASK_ID": "0"},  "grid_knn_rf[task0]"),
+    (PROD_HEADS_JOB,   {"SLURM_ARRAY_TASK_ID": "0"},  "prod_heads[task0]"),
+    (PROD_KNNRF_JOB,   {"SLURM_ARRAY_TASK_ID": "0"},  "prod_knn_rf[task0]"),
+]
+
+
+@pytest.mark.parametrize(
+    "script_relpath,extra_env,label", LEGACY_IMMUNE_CASES,
+    ids=[c[2] for c in LEGACY_IMMUNE_CASES],
+)
+def test_legacy_generic_env_names_are_ignored(script_relpath, extra_env, label):
+    base_env = {"DRY_RUN": "1"}
+    base_env.update(extra_env)
+
+    clean = _run_dry_no_suplat_override(JOBS_DIR / script_relpath, base_env)
+
+    poisoned_env = dict(base_env)
+    poisoned_env.update(BOGUS_LEGACY_ENV)
+    poisoned = _run_dry_no_suplat_override(JOBS_DIR / script_relpath, poisoned_env)
+
+    assert clean.returncode == poisoned.returncode, (
+        f"{script_relpath}: return code changed ({clean.returncode} -> {poisoned.returncode}) "
+        f"when legacy PROJECT/REPO_ROOT/PERSIST_DIR were poisoned\n"
+        f"--- clean stderr ---\n{clean.stderr}\n--- poisoned stderr ---\n{poisoned.stderr}")
+    assert _strip_timestamps(clean.stdout) == _strip_timestamps(poisoned.stdout), (
+        f"{script_relpath}: DRY_RUN output changed when legacy PROJECT/REPO_ROOT/PERSIST_DIR "
+        f"were poisoned -- the script is still reading one of them instead of its "
+        f"SUPLAT_-prefixed name\n"
+        f"--- clean ---\n{clean.stdout}\n--- poisoned ---\n{poisoned.stdout}")
+    for bogus_name, bogus_value in BOGUS_LEGACY_ENV.items():
+        assert bogus_value not in poisoned.stdout, (
+            f"{script_relpath}: poisoned {bogus_name}={bogus_value!r} leaked into DRY_RUN output")

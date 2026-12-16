@@ -51,20 +51,20 @@
 # Run `mkdir -p outputs/logs/nested_v1/grid_heads_pbn` before submitting
 # this job -- sbatch does not create missing --output/--error directories.
 
-# PERSIST_DIR/PROJECT overridable via env (outputs/logs/inductive/
+# SUPLAT_PERSIST_DIR/SUPLAT_REPO_ROOT overridable via env (outputs/logs/inductive/
 # 05_incident_grid_byol_deletion.md) so a DRY_RUN test can point this script
 # at a scratch tree instead of the real persist/repo roots. Default unchanged.
-export PERSIST_DIR="${PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
+export SUPLAT_PERSIST_DIR="${SUPLAT_PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
 
 set -euo pipefail
-: "${PERSIST_DIR:?Set PERSIST_DIR}"
+: "${SUPLAT_PERSIST_DIR:?Set SUPLAT_PERSIST_DIR}"
 : "${SLURM_ARRAY_TASK_ID:?This script must be submitted as a SLURM array job (--array=0-7)}"
 
 VENV=/users/mbredber/p3_SUPLAT/.venv
-PROJECT="${PROJECT:-/users/mbredber/p3_SUPLAT}"
+SUPLAT_REPO_ROOT="${SUPLAT_REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
 
 source "${VENV}/bin/activate"
-cd "${PROJECT}"
+cd "${SUPLAT_REPO_ROOT}"
 mkdir -p outputs/logs/nested_v1/grid_heads_pbn
 
 DRY_RUN="${DRY_RUN:-0}"
@@ -77,14 +77,14 @@ BYOL_SUBDIR_NAME="byol_preciseBN"
 # outputs/grid_byol/{selection,tuningview}, and restricts FOLDS to the
 # requested list (default still all 5).
 if [ "${INDUCTIVE}" = "1" ]; then
-    SPLITS_ROOT="${PERSIST_DIR}/outputs/inductive/data_splits/2"
-    SCORING_DIR="${PERSIST_DIR}/outputs/inductive/grid_byol/selection"
-    GRID_DIR="${PERSIST_DIR}/outputs/inductive/grid_classifiers/heads"
+    SPLITS_ROOT="${SUPLAT_PERSIST_DIR}/outputs/inductive/data_splits/2"
+    SCORING_DIR="${SUPLAT_PERSIST_DIR}/outputs/inductive/grid_byol/selection"
+    GRID_DIR="${SUPLAT_PERSIST_DIR}/outputs/inductive/grid_classifiers/heads"
 else
-    SPLITS_ROOT="${PERSIST_DIR}/outputs/data_splits/2"
-    TUNINGVIEW_ROOT="${PERSIST_DIR}/outputs/grid_byol/tuningview"
-    SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
-    GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/heads"
+    SPLITS_ROOT="${SUPLAT_PERSIST_DIR}/outputs/data_splits/2"
+    TUNINGVIEW_ROOT="${SUPLAT_PERSIST_DIR}/outputs/grid_byol/tuningview"
+    SCORING_DIR="${SUPLAT_PERSIST_DIR}/outputs/grid_byol/selection"
+    GRID_DIR="${SUPLAT_PERSIST_DIR}/outputs/grid_classifiers/heads"
 fi
 SEED=1
 F_LABEL=1
@@ -119,7 +119,7 @@ with open('${SCORING_DIR}/selection_v1_fold${FOLD}.json') as fh:
         exit 1
     fi
     if [ "${INDUCTIVE}" = "1" ]; then
-        FOLD_RUN_DIR[$FOLD]="${PERSIST_DIR}/outputs/inductive/grid_byol/byol_runs/${SELECTED}/data_seed_2/training_seed_2/cross_val_${FOLD}"
+        FOLD_RUN_DIR[$FOLD]="${SUPLAT_PERSIST_DIR}/outputs/inductive/grid_byol/byol_runs/${SELECTED}/data_seed_2/training_seed_2/cross_val_${FOLD}"
     else
         FOLD_RUN_DIR[$FOLD]="${TUNINGVIEW_ROOT}/fold${FOLD}"
     fi

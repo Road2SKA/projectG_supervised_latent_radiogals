@@ -75,20 +75,20 @@
 # Run `mkdir -p outputs/logs/nested_v1/prod_knn_rf_pbn` before submitting
 # this job -- sbatch does not create missing --output/--error directories.
 
-# PERSIST_DIR/PROJECT overridable via env (outputs/logs/inductive/
+# SUPLAT_PERSIST_DIR/SUPLAT_REPO_ROOT overridable via env (outputs/logs/inductive/
 # 05_incident_grid_byol_deletion.md) so a DRY_RUN test can point this script
 # at a scratch tree instead of the real persist/repo roots. Default unchanged.
-export PERSIST_DIR="${PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
+export SUPLAT_PERSIST_DIR="${SUPLAT_PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
 
 set -euo pipefail
-: "${PERSIST_DIR:?Set PERSIST_DIR}"
+: "${SUPLAT_PERSIST_DIR:?Set SUPLAT_PERSIST_DIR}"
 : "${SLURM_ARRAY_TASK_ID:?This script must be submitted as a SLURM array job (--array=0-4)}"
 
 VENV=/users/mbredber/p3_SUPLAT/.venv
-PROJECT="${PROJECT:-/users/mbredber/p3_SUPLAT}"
+SUPLAT_REPO_ROOT="${SUPLAT_REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
 
 source "${VENV}/bin/activate"
-cd "${PROJECT}"
+cd "${SUPLAT_REPO_ROOT}"
 mkdir -p outputs/logs/nested_v1/prod_knn_rf_pbn
 
 DRY_RUN="${DRY_RUN:-0}"
@@ -107,19 +107,19 @@ BYOL_SUBDIR_NAME="byol_preciseBN"
 #    enumeration is unchanged in both modes -- cells with no inductive
 #    backbone are skipped by this job's EXISTING missing-file guard. ──────
 if [ "${INDUCTIVE}" = "1" ]; then
-    SCORING_DIR="${PERSIST_DIR}/outputs/inductive/grid_byol/selection"
-    GRIDS_DIR="${PERSIST_DIR}/outputs/inductive/grid_classifiers/selection"
-    KNN_RF_GRID_DIR="${PERSIST_DIR}/outputs/inductive/grid_classifiers/knn_rf"
-    NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/inductive/final_byol/byol_runs"
-    PROD_DIR="${PERSIST_DIR}/outputs/inductive/final_classifiers"
-    SPLITS_DIR="${PERSIST_DIR}/outputs/inductive/data_splits/2/cross_val_${FOLD}"
+    SCORING_DIR="${SUPLAT_PERSIST_DIR}/outputs/inductive/grid_byol/selection"
+    GRIDS_DIR="${SUPLAT_PERSIST_DIR}/outputs/inductive/grid_classifiers/selection"
+    KNN_RF_GRID_DIR="${SUPLAT_PERSIST_DIR}/outputs/inductive/grid_classifiers/knn_rf"
+    NESTED_FINAL_ROOT="${SUPLAT_PERSIST_DIR}/outputs/inductive/final_byol/byol_runs"
+    PROD_DIR="${SUPLAT_PERSIST_DIR}/outputs/inductive/final_classifiers"
+    SPLITS_DIR="${SUPLAT_PERSIST_DIR}/outputs/inductive/data_splits/2/cross_val_${FOLD}"
 else
-    SCORING_DIR="${PERSIST_DIR}/outputs/grid_byol/selection"
-    GRIDS_DIR="${PERSIST_DIR}/outputs/grid_classifiers/selection"
-    KNN_RF_GRID_DIR="${PERSIST_DIR}/outputs/grid_classifiers/knn_rf"
-    NESTED_FINAL_ROOT="${PERSIST_DIR}/outputs/final_byol/byol_runs"
-    PROD_DIR="${PERSIST_DIR}/outputs/final_classifiers"
-    SPLITS_DIR="${PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
+    SCORING_DIR="${SUPLAT_PERSIST_DIR}/outputs/grid_byol/selection"
+    GRIDS_DIR="${SUPLAT_PERSIST_DIR}/outputs/grid_classifiers/selection"
+    KNN_RF_GRID_DIR="${SUPLAT_PERSIST_DIR}/outputs/grid_classifiers/knn_rf"
+    NESTED_FINAL_ROOT="${SUPLAT_PERSIST_DIR}/outputs/final_byol/byol_runs"
+    PROD_DIR="${SUPLAT_PERSIST_DIR}/outputs/final_classifiers"
+    SPLITS_DIR="${SUPLAT_PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
 fi
 SEED=1
 F="1"

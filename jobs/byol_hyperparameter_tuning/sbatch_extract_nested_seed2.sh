@@ -48,11 +48,11 @@
 #   that is written by the SEPARATE per-fold recalibration step, task 3).
 
 echo "START: $(date)  TASK_ID=${SLURM_ARRAY_TASK_ID}"
-# REPO_ROOT overridable via env (outputs/logs/inductive/
+# SUPLAT_REPO_ROOT overridable via env (outputs/logs/inductive/
 # 05_incident_grid_byol_deletion.md) so a DRY_RUN test can point this script
 # at a scratch tree instead of the real repo root. Default unchanged.
-REPO_ROOT="${REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
-cd "${REPO_ROOT}"
+SUPLAT_REPO_ROOT="${SUPLAT_REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
+cd "${SUPLAT_REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 
 DRY_RUN="${DRY_RUN:-0}"

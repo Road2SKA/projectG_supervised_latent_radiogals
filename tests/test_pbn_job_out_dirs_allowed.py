@@ -32,7 +32,7 @@ PBN_SCRIPTS = sorted(REPO_ROOT.joinpath("jobs").glob("*_pbn.sh"))
 # some of these scripts also assign, which is where they READ an already-
 # selected grid's selection_<group>_fold<i>.json from, never an --out-dir
 # target.
-OUTPUT_ROOT_RE = re.compile(r'^(?:GRID_DIR|PROD_DIR)="\$\{PERSIST_DIR\}/outputs/([^/"]+)')
+OUTPUT_ROOT_RE = re.compile(r'^(?:GRID_DIR|PROD_DIR)="\$\{SUPLAT_PERSIST_DIR\}/outputs/([^/"]+)')
 
 # Only scripts that actually INVOKE one of the three guarded training
 # scripts are in scope for the GRID_DIR/PROD_DIR check below -- a *_pbn.sh
