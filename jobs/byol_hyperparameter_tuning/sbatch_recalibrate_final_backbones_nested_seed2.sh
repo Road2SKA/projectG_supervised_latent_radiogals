@@ -55,11 +55,37 @@
 # INDUCTIVE=1: reads outputs/inductive/grid_byol/selection/selection_v1_fold<i>.json,
 #   outputs/inductive/final_byol/byol_runs/. FOLDS picks which fold-slots
 #   are real work. Nothing in this script contains a literal "cross_val_0".
+#
+# ── SEEDS / SEED_NOISE_ROOT (seed-variance replicates, outputs/logs/
+#    seed_noise/) ────────────────────────────────────────────────────────────
+# SEEDS (default "2", the single hardcoded training-seed this script always
+#   used before): space-separated --training-seed list this backbone was
+#   trained at (jobs/byol_hyperparameter_tuning/
+#   sbatch_train_final_backbones_nested_seed2_v1_labelfix.sh /
+#   sbatch_train_sw0_nested_seed2_v1.sh). Task id now decomposes 3-way:
+#   backbone_idx = i % 2, rem = i / 2, seed_idx = rem % N_SEEDS,
+#   fold_pos = rem / N_SEEDS. With the default SEEDS="2" (N_SEEDS=1) this
+#   is arithmetically identical to the pre-existing backbone_idx/fold_pos
+#   mapping (rem IS fold_pos), so default behavior is unaffected.
+# SEED_NOISE_ROOT (default unset): overrides OUTPUT_TREE to
+#   "${SEED_NOISE_ROOT}/final_byol" (SCORING_DIR/SPLITS_DIR stay the fixed/
+#   shared originals). Unset: OUTPUT_TREE and the task-id decomposition are
+#   EXACTLY as before -- every DRY_RUN command byte-identical to
+#   pre-seed-noise behavior (tests/test_seed_noise_jobs_dry_run.py).
 
 echo "START: $(date)  TASK_ID=${SLURM_ARRAY_TASK_ID}"
-export PERSIST_DIR=/capstor/store/cscs/ska/sk036/p3_SUPLAT
-REPO_ROOT=/users/mbredber/p3_SUPLAT
-cd "${REPO_ROOT}"
+# SUPLAT_REPO_ROOT/SUPLAT_PERSIST_DIR overridable via env (outputs/logs/inductive/
+# 05_incident_grid_byol_deletion.md) so a DRY_RUN test can point this script
+# at a scratch tree instead of the real repo/persist roots. Default unchanged.
+# (This script previously hardcoded REPO_ROOT and exported the legacy,
+# non-SUPLAT-prefixed PERSIST_DIR directly -- the exact ambient-collision
+# pattern tests/test_inductive_jobs_dry_run.py's test_legacy_generic_env_
+# names_are_ignored guards every sibling script against; PERSIST_DIR itself
+# was never actually read anywhere else in this file, so this rename is a
+# pure no-op at the default value.)
+SUPLAT_REPO_ROOT="${SUPLAT_REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
+SUPLAT_PERSIST_DIR="${SUPLAT_PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
+cd "${SUPLAT_REPO_ROOT}"
 source /users/mbredber/p3_SUPLAT/.venv/bin/activate
 mkdir -p outputs/logs/nested_v1/preciseBN
 
@@ -68,6 +94,10 @@ INDUCTIVE="${INDUCTIVE:-0}"
 FOLDS="${FOLDS:-0 1 2 3 4}"
 read -ra FOLDS_ARR <<< "${FOLDS}"
 N_FOLDS=${#FOLDS_ARR[@]}
+SEEDS="${SEEDS:-2}"
+read -ra SEEDS_ARR <<< "${SEEDS}"
+N_SEEDS=${#SEEDS_ARR[@]}
+SEED_NOISE_ROOT="${SEED_NOISE_ROOT:-}"
 
 if [ "${INDUCTIVE}" = "1" ]; then
     SCORING_DIR="outputs/inductive/grid_byol/selection"
@@ -78,16 +108,22 @@ else
     OUTPUT_TREE="outputs/final_byol"
     SPLITS_DIR="outputs/data_splits/2"
 fi
+if [ -n "${SEED_NOISE_ROOT}" ]; then
+    OUTPUT_TREE="${SEED_NOISE_ROOT}/final_byol"
+fi
 
 i=${SLURM_ARRAY_TASK_ID}
-fold_pos=$(( i / 2 ))
 backbone_idx=$(( i % 2 ))
+rem=$(( i / 2 ))
+seed_idx=$(( rem % N_SEEDS ))
+fold_pos=$(( rem / N_SEEDS ))
 if [ "${fold_pos}" -ge "${N_FOLDS}" ]; then
     echo "[SKIP] task ${i}: fold_pos ${fold_pos} >= ${N_FOLDS} folds requested (FOLDS=${FOLDS})"
     echo "END: $(date)"
     exit 0
 fi
 fold="${FOLDS_ARR[$fold_pos]}"
+TRAINING_SEED="${SEEDS_ARR[$seed_idx]}"
 
 SELECTED=$(python3 -c "
 import json
@@ -105,8 +141,9 @@ else
     RUN_NAME="${SELECTED}_sw0.0_f1"
 fi
 echo "fold=${fold}  selected_config=${SELECTED}  run_name=${RUN_NAME}"
+[ -n "${SEED_NOISE_ROOT}" ] && echo "training_seed=${TRAINING_SEED}"
 
-RUN_DIR="${OUTPUT_TREE}/byol_runs/${RUN_NAME}/data_seed_2/training_seed_2"
+RUN_DIR="${OUTPUT_TREE}/byol_runs/${RUN_NAME}/data_seed_2/training_seed_${TRAINING_SEED}"
 if [ "${DRY_RUN}" != "1" ] && [ ! -d "${RUN_DIR}" ]; then
     echo "ERROR: expected run dir not found: ${RUN_DIR}" >&2
     exit 1

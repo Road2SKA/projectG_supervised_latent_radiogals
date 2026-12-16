@@ -63,6 +63,27 @@
 #   the inductive f=1 fold-0 chain the audit covers; f=1's own embeddings
 #   (train_byol.py's own end-of-training dump) and the train_index.npy/
 #   test_index.npy copy step below are unaffected and still run.
+#
+# ── SEEDS / SEED_NOISE_ROOT (seed-variance replicates, outputs/logs/
+#    seed_noise/) ────────────────────────────────────────────────────────────
+# SEEDS (default "2", the single hardcoded training-seed this script always
+#   used before): space-separated --training-seed list. WHENEVER this
+#   script is already in its FOLDS-array mode (INDUCTIVE=1 or
+#   SEED_NOISE_ROOT set), the array task id decomposes as
+#   seed_idx = i % N_SEEDS, fold_pos = i / N_SEEDS; with the default
+#   SEEDS="2" (N_SEEDS=1) this is arithmetically identical to the
+#   pre-existing fold_pos=i mapping, so plain INDUCTIVE=1 behavior is
+#   unaffected. The INDUCTIVE=0/SEED_NOISE_ROOT-unset branch (array index
+#   IS the fold, 0-4) is untouched by SEEDS entirely -- always trains at
+#   TRAINING_SEED=SEEDS_ARR[0] ("2" by default).
+# SEED_NOISE_ROOT (default unset): overrides OUTPUT_TREE to
+#   "${SEED_NOISE_ROOT}/final_byol" (SCORING_DIR/SPLITS_ROOT stay the fixed/
+#   shared originals -- never duplicated under the new root) and ALSO
+#   suppresses the f<1 FRACTIONS extraction loop (same rationale as
+#   INDUCTIVE=1: seed-noise scope is f=1 only). Unset: OUTPUT_TREE, the
+#   task-id decomposition, and the FRACTIONS loop are EXACTLY as before --
+#   every DRY_RUN command this script prints is byte-identical to
+#   pre-seed-noise behavior (tests/test_seed_noise_jobs_dry_run.py).
 
 echo "START: $(date)  TASK_ID=${SLURM_ARRAY_TASK_ID}"
 # SUPLAT_REPO_ROOT/SUPLAT_PERSIST_DIR overridable via env (outputs/logs/inductive/
@@ -78,6 +99,10 @@ INDUCTIVE="${INDUCTIVE:-0}"
 FOLDS="${FOLDS:-0 1 2 3 4}"
 read -ra FOLDS_ARR <<< "${FOLDS}"
 N_FOLDS=${#FOLDS_ARR[@]}
+SEEDS="${SEEDS:-2}"
+read -ra SEEDS_ARR <<< "${SEEDS}"
+N_SEEDS=${#SEEDS_ARR[@]}
+SEED_NOISE_ROOT="${SEED_NOISE_ROOT:-}"
 
 if [ "${INDUCTIVE}" = "1" ]; then
     SCORING_DIR="outputs/inductive/grid_byol/selection"
@@ -88,20 +113,28 @@ else
     OUTPUT_TREE="outputs/final_byol"
     SPLITS_ROOT="outputs/data_splits/2"
 fi
+if [ -n "${SEED_NOISE_ROOT}" ]; then
+    OUTPUT_TREE="${SEED_NOISE_ROOT}/final_byol"
+fi
 FRACTIONS=("0.05" "0.1" "0.25" "0.5")
 
-if [ "${INDUCTIVE}" = "1" ]; then
+if [ "${INDUCTIVE}" = "1" ] || [ -n "${SEED_NOISE_ROOT}" ]; then
     i=${SLURM_ARRAY_TASK_ID}
-    if [ "${i}" -ge "${N_FOLDS}" ]; then
+    seed_idx=$(( i % N_SEEDS ))
+    fold_pos=$(( i / N_SEEDS ))
+    if [ "${fold_pos}" -ge "${N_FOLDS}" ]; then
         echo "[SKIP] task ${i}: >= ${N_FOLDS} folds requested (FOLDS=${FOLDS})"
         echo "END: $(date)"
         exit 0
     fi
-    fold="${FOLDS_ARR[$i]}"
+    fold="${FOLDS_ARR[$fold_pos]}"
+    TRAINING_SEED="${SEEDS_ARR[$seed_idx]}"
 else
     fold=${SLURM_ARRAY_TASK_ID}
+    TRAINING_SEED="${SEEDS_ARR[0]}"
 fi
 echo "fold=${fold}  sw=0.0  f=1"
+[ -n "${SEED_NOISE_ROOT}" ] && echo "training_seed=${TRAINING_SEED}"
 
 # ── This fold's v1-restricted selected config (same resolution as
 #    sbatch_train_final_backbones_nested_seed2_v1.sh) ──────────────────────
@@ -158,7 +191,7 @@ TRAIN_CMD=(python scripts/train_byol.py
     --weighting           closest
     --batch-size          512
     --epochs              300
-    --training-seed       2
+    --training-seed       "${TRAINING_SEED}"
     --data-seed           2
     --lr                  3e-4
     --lr-schedule         "${LRSCHED}"
@@ -175,7 +208,7 @@ fi
 
 echo "[CMD] ${TRAIN_CMD[*]}"
 
-RUN_DIR="${OUTPUT_TREE}/byol_runs/${RUN_NAME}/data_seed_2/training_seed_2"
+RUN_DIR="${OUTPUT_TREE}/byol_runs/${RUN_NAME}/data_seed_2/training_seed_${TRAINING_SEED}"
 FOLD_DIR="${RUN_DIR}/cross_val_${fold}"
 BYOL_DIR="${FOLD_DIR}/data/byol"
 
@@ -199,11 +232,11 @@ if [ "${DRY_RUN}" != "1" ]; then
 fi
 
 # ── f<1: real extraction, reusing the just-trained checkpoint -- SKIPPED
-#    entirely in inductive mode (see header comment). ──────────────────────
-if [ "${INDUCTIVE}" != "1" ]; then
+#    entirely in inductive mode or seed-noise mode (see header comment). ───
+if [ "${INDUCTIVE}" != "1" ] && [ -z "${SEED_NOISE_ROOT}" ]; then
     CHECKPOINT="${FOLD_DIR}/byol_model_best.pt"
     for F in "${FRACTIONS[@]}"; do
-        DEST_RUN_DIR="${OUTPUT_TREE}/byol_runs/${SELECTED}_sw0.0_f${F}/data_seed_2/training_seed_2"
+        DEST_RUN_DIR="${OUTPUT_TREE}/byol_runs/${SELECTED}_sw0.0_f${F}/data_seed_2/training_seed_${TRAINING_SEED}"
         DEST_BYOL_DIR="${DEST_RUN_DIR}/cross_val_${fold}/data/byol"
 
         if [ -f "${DEST_BYOL_DIR}/train_index.npy" ]; then

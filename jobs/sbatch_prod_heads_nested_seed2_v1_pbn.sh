@@ -99,6 +99,13 @@
 # dir it resolved, flagging any that don't exist on disk), without running
 # python or touching disk.
 #
+# SEEDS / SEED_NOISE_ROOT (seed-variance replicates, outputs/logs/
+# seed_noise/): SEEDS adds a seed dimension to the array task id (default
+# "2", byte-identical to before -- see the SEED_NOISE_ROOT block below for
+# the full pattern); SEED_NOISE_ROOT (default unset) redirects PROD_DIR/
+# NESTED_FINAL_ROOT to the new root, links the classifier's own --seed to
+# this task's TRAINING_SEED, and adds a training_seed_<N> level to OUT_DIR.
+#
 # Run `mkdir -p outputs/logs/nested_v1/prod_heads_pbn` before submitting
 # this job -- sbatch does not create missing --output/--error directories.
 
@@ -123,11 +130,17 @@ INDUCTIVE="${INDUCTIVE:-0}"
 FOLDS="${FOLDS:-0 1 2 3 4}"
 read -ra FOLDS_ARR <<< "${FOLDS}"
 N_FOLDS=${#FOLDS_ARR[@]}
-if [ "${SLURM_ARRAY_TASK_ID}" -ge "${N_FOLDS}" ]; then
+SEEDS="${SEEDS:-2}"
+read -ra SEEDS_ARR <<< "${SEEDS}"
+N_SEEDS=${#SEEDS_ARR[@]}
+SEED_IDX=$(( SLURM_ARRAY_TASK_ID % N_SEEDS ))
+FOLD_POS=$(( SLURM_ARRAY_TASK_ID / N_SEEDS ))
+if [ "${FOLD_POS}" -ge "${N_FOLDS}" ]; then
     echo "[SKIP] task ${SLURM_ARRAY_TASK_ID}: >= ${N_FOLDS} folds requested (FOLDS=${FOLDS})"
     exit 0
 fi
-FOLD="${FOLDS_ARR[$SLURM_ARRAY_TASK_ID]}"
+FOLD="${FOLDS_ARR[$FOLD_POS]}"
+TRAINING_SEED="${SEEDS_ARR[$SEED_IDX]}"
 BYOL_SUBDIR_NAME="byol_preciseBN"
 
 # ── INDUCTIVE switch (outputs/logs/inductive/00_audit.md). The task-cell
@@ -153,7 +166,35 @@ else
     PROD_DIR="${SUPLAT_PERSIST_DIR}/outputs/final_classifiers"
     SPLITS_DIR="${SUPLAT_PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
 fi
-SEED=1
+
+# ── SEEDS / SEED_NOISE_ROOT (seed-variance replicates, outputs/logs/
+#    seed_noise/) -- see sbatch_train_final_backbones_nested_seed2_v1_
+#    labelfix.sh's header for the general pattern. SEEDS (default "2",
+#    the backbone training-seed this cell's backbone was trained at) adds a
+#    seed dimension to the array task id: seed_idx = i % N_SEEDS,
+#    fold_pos = i / N_SEEDS -- with the default SEEDS="2" (N_SEEDS=1) this
+#    is identical to the pre-existing fold_pos=i mapping. SEED_NOISE_ROOT
+#    (default unset) overrides PROD_DIR/NESTED_FINAL_ROOT to the new root
+#    (GRIDS_DIR/HEADS_GRID_DIR/SCORING_DIR/SPLITS_DIR stay the fixed/shared
+#    originals -- hyperparameter selection is never redone per seed), makes
+#    the classifier's OWN --seed equal to this task's TRAINING_SEED (rather
+#    than the independent hardcoded classifier seed used otherwise), and
+#    appends a training_seed_<N> level to OUT_DIR so multiple seed
+#    replicates under the SAME new root never collide. Unset: SEED stays
+#    the original hardcoded 1, OUT_DIR is unchanged, and every DRY_RUN
+#    command this script prints is byte-identical to pre-seed-noise
+#    behavior (tests/test_seed_noise_jobs_dry_run.py).
+SEED_NOISE_ROOT="${SEED_NOISE_ROOT:-}"
+
+if [ -n "${SEED_NOISE_ROOT}" ]; then
+    PROD_DIR="${SUPLAT_PERSIST_DIR}/${SEED_NOISE_ROOT}/final_classifiers"
+    NESTED_FINAL_ROOT="${SUPLAT_PERSIST_DIR}/${SEED_NOISE_ROOT}/final_byol/byol_runs"
+    SEED="${TRAINING_SEED}"
+    SEED_SUBDIR="/training_seed_${TRAINING_SEED}"
+else
+    SEED="${SEED:-1}"
+    SEED_SUBDIR=""
+fi
 
 mkdir -p "${PROD_DIR}"
 
@@ -199,7 +240,7 @@ resolve_backbone_dir() {
     sw_tag=$(nested_v1_sw_tag "${SW}")
     suffix=""
     [ "${SW}" != "0.0" ] && suffix="_labelfix"
-    echo "${NESTED_FINAL_ROOT}/${BACKBONE_CONFIG}_sw${sw_tag}_f${F}${suffix}/data_seed_2/training_seed_2/cross_val_${FOLD}"
+    echo "${NESTED_FINAL_ROOT}/${BACKBONE_CONFIG}_sw${sw_tag}_f${F}${suffix}/data_seed_2/training_seed_${TRAINING_SEED}/cross_val_${FOLD}"
 }
 
 # ── backbone guard: assert the resolved dir's own (sw, f), parsed back out
@@ -292,22 +333,37 @@ for GROUP_TAG in "${GROUP_TAGS[@]}"; do
 done
 
 # ── the 33 (task, sw, f, label_set) cells -- identical to
-#    jobs/sbatch_prod_heads_seed2_v2.sh's own TASKS/SWS/FS/LABEL_SETS ──────
-TASKS=(); SWS=(); FS=(); LABEL_SETS=()
-for sw in 0.0 0.05 0.1 0.5 1.0 10.0; do
-    TASKS+=("wsup"); SWS+=("${sw}"); FS+=("1"); LABEL_SETS+=("initial_pure")
-done
-for sw in 0.0 0.05 0.1; do
-    for f in 0.05 0.1 0.25 0.5 1; do
-        TASKS+=("fractions"); SWS+=("${sw}"); FS+=("${f}"); LABEL_SETS+=("initial_pure")
+#    jobs/sbatch_prod_heads_seed2_v2.sh's own TASKS/SWS/FS/LABEL_SETS --
+#    UNLESS SEED_NOISE_ROOT is set, in which case this is restricted to
+#    exactly the 2 cells the seed-noise chain's final-backbone jobs ever
+#    train a backbone for (task=wsup, f=1, sw in {0.0, 0.1}) -- every other
+#    cell would otherwise just be enumerated, resolve to a MISSING
+#    backbone, and be skipped anyway (that guard still exists and still
+#    fires for any cell outside this restricted list), but never
+#    enumerating them at all is clearer and matches the inductive chain's
+#    own scope. Unset: identical 33-cell enumeration as before. ───────────
+if [ -n "${SEED_NOISE_ROOT}" ]; then
+    TASKS=("wsup" "wsup")
+    SWS=("0.0" "0.1")
+    FS=("1" "1")
+    LABEL_SETS=("initial_pure" "initial_pure")
+else
+    TASKS=(); SWS=(); FS=(); LABEL_SETS=()
+    for sw in 0.0 0.05 0.1 0.5 1.0 10.0; do
+        TASKS+=("wsup"); SWS+=("${sw}"); FS+=("1"); LABEL_SETS+=("initial_pure")
     done
-done
-for sw in 0.0 0.05 0.1 0.5 1.0 10.0; do
-    TASKS+=("fri_vs_frii"); SWS+=("${sw}"); FS+=("1"); LABEL_SETS+=("fri_vs_frii")
-done
-for sw in 0.0 0.05 0.1 0.5 1.0 10.0; do
-    TASKS+=("multilabel"); SWS+=("${sw}"); FS+=("1"); LABEL_SETS+=("initial_multilabel")
-done
+    for sw in 0.0 0.05 0.1; do
+        for f in 0.05 0.1 0.25 0.5 1; do
+            TASKS+=("fractions"); SWS+=("${sw}"); FS+=("${f}"); LABEL_SETS+=("initial_pure")
+        done
+    done
+    for sw in 0.0 0.05 0.1 0.5 1.0 10.0; do
+        TASKS+=("fri_vs_frii"); SWS+=("${sw}"); FS+=("1"); LABEL_SETS+=("fri_vs_frii")
+    done
+    for sw in 0.0 0.05 0.1 0.5 1.0 10.0; do
+        TASKS+=("multilabel"); SWS+=("${sw}"); FS+=("1"); LABEL_SETS+=("initial_multilabel")
+    done
+fi
 
 N=0
 TOTAL=$(( ${#TASKS[@]} * ${#GROUP_TAGS[@]} ))
@@ -334,7 +390,7 @@ for i in "${!TASKS[@]}"; do
 
     for GROUP_TAG in "${GROUP_TAGS[@]}"; do
         N=$((N + 1))
-        OUT_DIR="${PROD_DIR}/${TASK}/${GROUP_TAG}/${RUN_SUFFIX}/cross_val_${FOLD}"
+        OUT_DIR="${PROD_DIR}/${TASK}/${GROUP_TAG}/${RUN_SUFFIX}/cross_val_${FOLD}${SEED_SUBDIR}"
 
         if [ -f "${OUT_DIR}/test_metrics.json" ]; then
             echo "[${N}/${TOTAL}] [${TASK}/${GROUP_TAG}/${RUN_SUFFIX}] SKIP (test_metrics.json already exists)"

@@ -74,6 +74,31 @@
 #   writes outputs/inductive/final_byol. --inductive/--no-precise-bn added;
 #   --no-timestamp/--cross-val/--fold/--training-seed/--data-seed were
 #   ALREADY present in the un-fixed command, unchanged.
+#
+# ── SEEDS / SEED_NOISE_ROOT (seed-variance replicates, outputs/logs/
+#    seed_noise/) ────────────────────────────────────────────────────────────
+# SEEDS (default "2", matching the single hardcoded training-seed this
+#   script always used before): space-separated list of --training-seed
+#   values. The array task id now decomposes as seed_idx = i % N_SEEDS,
+#   fold_pos = i / N_SEEDS WHENEVER this script is already in its
+#   single-(sw,f)-pair mode (INDUCTIVE=1 or SEED_NOISE_ROOT set) -- with the
+#   default SEEDS="2" (N_SEEDS=1) this is arithmetically identical to the
+#   pre-existing seed_idx=0/fold_pos=i mapping, so neither INDUCTIVE=0 nor
+#   INDUCTIVE=1 default behavior changes. The un-restricted (INDUCTIVE=0,
+#   SEED_NOISE_ROOT unset) 65-task grid branch is untouched by SEEDS
+#   entirely -- it always trains at TRAINING_SEED=SEEDS_ARR[0] ("2" by
+#   default).
+# SEED_NOISE_ROOT (default unset): when set (e.g.
+#   outputs/seed_noise/transductive or outputs/seed_noise/inductive),
+#   overrides OUTPUT_TREE to "${SEED_NOISE_ROOT}/final_byol" (NOT
+#   SCORING_DIR/SPLITS_ROOT -- the selected LI-BYOL config and the data
+#   splits are fixed/shared across every seed replicate, never duplicated
+#   under the new root) and forces the single-(sw,f)-pair restricted branch
+#   regardless of INDUCTIVE, so a transductive seed-noise replicate trains
+#   only the same w_sup=0.1/f=1 cell the inductive chain already restricts
+#   to. Unset: OUTPUT_TREE and the task-id decomposition are EXACTLY as
+#   before -- every DRY_RUN command this script prints is byte-identical to
+#   pre-seed-noise behavior (tests/test_seed_noise_jobs_dry_run.py).
 
 echo "START: $(date)  TASK_ID=${SLURM_ARRAY_TASK_ID}"
 # SUPLAT_REPO_ROOT/SUPLAT_PERSIST_DIR overridable via env (outputs/logs/inductive/
@@ -89,6 +114,10 @@ INDUCTIVE="${INDUCTIVE:-0}"
 FOLDS="${FOLDS:-0 1 2 3 4}"
 read -ra FOLDS_ARR <<< "${FOLDS}"
 N_FOLDS=${#FOLDS_ARR[@]}
+SEEDS="${SEEDS:-2}"
+read -ra SEEDS_ARR <<< "${SEEDS}"
+N_SEEDS=${#SEEDS_ARR[@]}
+SEED_NOISE_ROOT="${SEED_NOISE_ROOT:-}"
 
 if [ "${INDUCTIVE}" = "1" ]; then
     SCORING_DIR="outputs/inductive/grid_byol/selection"
@@ -98,6 +127,9 @@ else
     SCORING_DIR="outputs/grid_byol/selection"
     OUTPUT_TREE="outputs/final_byol"
     SPLITS_ROOT="outputs/data_splits/2"
+fi
+if [ -n "${SEED_NOISE_ROOT}" ]; then
+    OUTPUT_TREE="${SEED_NOISE_ROOT}/final_byol"
 fi
 
 # =============================================================================
@@ -109,23 +141,28 @@ N_SW_F=${#SW_VALUES[@]}
 
 i=${SLURM_ARRAY_TASK_ID}
 
-if [ "${INDUCTIVE}" = "1" ]; then
-    if [ "${i}" -ge "${N_FOLDS}" ]; then
+if [ "${INDUCTIVE}" = "1" ] || [ -n "${SEED_NOISE_ROOT}" ]; then
+    seed_idx=$(( i % N_SEEDS ))
+    fold_pos=$(( i / N_SEEDS ))
+    if [ "${fold_pos}" -ge "${N_FOLDS}" ]; then
         echo "[SKIP] task ${i}: >= ${N_FOLDS} folds requested (FOLDS=${FOLDS})"
         echo "END: $(date)"
         exit 0
     fi
-    fold="${FOLDS_ARR[$i]}"
-    sw_f_idx=1   # SW_VALUES[1]="0.1" F_VALUES[1]="1" -- the only (sw,f) pair run in inductive mode
+    fold="${FOLDS_ARR[$fold_pos]}"
+    TRAINING_SEED="${SEEDS_ARR[$seed_idx]}"
+    sw_f_idx=1   # SW_VALUES[1]="0.1" F_VALUES[1]="1" -- the only (sw,f) pair run in inductive/seed-noise mode
 else
     fold=$(( i / N_SW_F ))
     sw_f_idx=$(( i % N_SW_F ))
+    TRAINING_SEED="${SEEDS_ARR[0]}"
 fi
 SW="${SW_VALUES[$sw_f_idx]}"
 F="${F_VALUES[$sw_f_idx]}"
 F_STR="${F%.0}"
 
 echo "fold=${fold}  sw=${SW}  f=${F}"
+[ -n "${SEED_NOISE_ROOT}" ] && echo "training_seed=${TRAINING_SEED}"
 
 # =============================================================================
 # Pre-flight: the restrict-file this task needs must already exist.
@@ -200,7 +237,7 @@ CMD=(python scripts/train_byol.py
     --weighting           closest
     --batch-size          512
     --epochs              300
-    --training-seed       2
+    --training-seed       "${TRAINING_SEED}"
     --data-seed           2
     --lr                  3e-4
     --lr-schedule         "${LRSCHED}"
@@ -220,7 +257,7 @@ echo "[CMD] ${CMD[*]}"
 if [ "${DRY_RUN}" != "1" ]; then
     "${CMD[@]}"
 
-    RUN_DIR="${OUTPUT_TREE}/byol_runs/${RUN_NAME}/data_seed_2/training_seed_2"
+    RUN_DIR="${OUTPUT_TREE}/byol_runs/${RUN_NAME}/data_seed_2/training_seed_${TRAINING_SEED}"
     HIST_PATH="${RUN_DIR}/cross_val_${fold}/data/byol/training_history.npy"
     if [ -f "${HIST_PATH}" ]; then
         python3 -c "

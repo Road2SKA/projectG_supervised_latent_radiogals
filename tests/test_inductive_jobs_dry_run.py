@@ -19,17 +19,27 @@ session-scoped guard fixture for the backstop that now catches any
 regression of this kind, here or in any other test file.
 
 Two kinds of check, matching the task's own testing requirements:
-  1. INDUCTIVE=0, default FOLDS: DRY_RUN output is IDENTICAL to
-     origin/cross_val's version of the same script (via `git show`), for
-     every job that has a direct origin counterpart. A few jobs are new
-     (no origin equivalent at all -- the grid/final-backbone precise-BN
-     recalibration jobs, the final-classifiers summary job) and are
-     explicitly exempted, noted inline.
+  1. INDUCTIVE=0, default FOLDS: DRY_RUN output is IDENTICAL to a PINNED
+     pre-inductive baseline commit's version of the same script (via
+     `git show <BASELINE_REF>:<path>`), for every job that has a direct
+     baseline counterpart. A few jobs are new (no baseline equivalent at
+     all -- the grid/final-backbone precise-BN recalibration jobs, the
+     final-classifiers summary job) and are explicitly exempted, noted
+     inline.
   2. INDUCTIVE=1, FOLDS=0 and FOLDS="0 1 2 3 4": no command references
      any transductive output root, "tuningview", or the reused production
      backbone; every train_byol.py call carries --inductive/
      --no-precise-bn/the correct --pool-exclude-name; array sizes (number
      of non-SKIP tasks) match the requested fold count.
+
+BASELINE_REF (below) used to be the literal branch ref "origin/cross_val"
+-- as of 2026-12-16 that branch has moved forward past the inductive-mode
+work itself (it now contains these same INDUCTIVE switches, and no longer
+even has jobs/_archive/sbatch_hpsweep_nested_seed2.sh at all), so comparing
+against it stopped being a "before inductive-mode" baseline at all. Pinned
+instead to commit ccc8022a (the last commit before any inductive-mode work
+started on this branch) -- a fixed commit can't drift out from under this
+test file the way a moving branch ref can.
 """
 import os
 import re
@@ -41,6 +51,10 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 JOBS_DIR = REPO_ROOT / "jobs"
+
+# Last commit before any inductive-mode work started on this branch -- see
+# module docstring for why this replaced the moving "origin/cross_val" ref.
+BASELINE_REF = "ccc8022a"
 
 FORBIDDEN_SUBSTRINGS = (
     "outputs/grid_byol/", "outputs/final_byol/", "outputs/grid_classifiers/",
@@ -70,12 +84,12 @@ def _strip_timestamps(text):
     return _TIMESTAMP_RE.sub("<TIMESTAMP>", text)
 
 
-def _origin_text(relpath):
+def _origin_text(relpath, ref=BASELINE_REF):
     result = subprocess.run(
-        ["git", "show", f"origin/cross_val:{relpath}"],
+        ["git", "show", f"{ref}:{relpath}"],
         cwd=REPO_ROOT, capture_output=True, text=True, timeout=30,
     )
-    assert result.returncode == 0, f"git show failed for {relpath}: {result.stderr}"
+    assert result.returncode == 0, f"git show failed for {ref}:{relpath}: {result.stderr}"
     return result.stdout
 
 
@@ -93,8 +107,9 @@ def _assert_dry_run_identical_to_origin(script_relpath, origin_relpath, task_ids
             got = _run_dry(JOBS_DIR / script_relpath, env)
             want = _run_dry(origin_script, env)
             assert _strip_timestamps(got.stdout) == _strip_timestamps(want.stdout), (
-                f"{script_relpath} task {task_id}: INDUCTIVE=0 output diverged from origin\n"
-                f"--- origin ---\n{want.stdout}\n--- modified ---\n{got.stdout}")
+                f"{script_relpath} task {task_id}: INDUCTIVE=0 output diverged from "
+                f"the {BASELINE_REF} baseline\n"
+                f"--- baseline ---\n{want.stdout}\n--- modified ---\n{got.stdout}")
     finally:
         origin_script.unlink(missing_ok=True)
 

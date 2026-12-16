@@ -72,6 +72,14 @@
 # dir it resolved, flagging any that don't exist on disk, or any missing
 # input file), without running python or touching disk.
 #
+# SEEDS / SEED_NOISE_ROOT (seed-variance replicates, outputs/logs/
+# seed_noise/): see sbatch_prod_heads_nested_seed2_v1_pbn.sh's header for
+# the full pattern (identical here) -- SEEDS adds a seed dimension to the
+# array task id (default "2", byte-identical to before); SEED_NOISE_ROOT
+# (default unset) redirects PROD_DIR/NESTED_FINAL_ROOT to the new root,
+# links the classifier's own --seed to this task's TRAINING_SEED, and adds
+# a training_seed_<N> level to OUT_DIR.
+#
 # Run `mkdir -p outputs/logs/nested_v1/prod_knn_rf_pbn` before submitting
 # this job -- sbatch does not create missing --output/--error directories.
 
@@ -96,11 +104,17 @@ INDUCTIVE="${INDUCTIVE:-0}"
 FOLDS="${FOLDS:-0 1 2 3 4}"
 read -ra FOLDS_ARR <<< "${FOLDS}"
 N_FOLDS=${#FOLDS_ARR[@]}
-if [ "${SLURM_ARRAY_TASK_ID}" -ge "${N_FOLDS}" ]; then
+SEEDS="${SEEDS:-2}"
+read -ra SEEDS_ARR <<< "${SEEDS}"
+N_SEEDS=${#SEEDS_ARR[@]}
+SEED_IDX=$(( SLURM_ARRAY_TASK_ID % N_SEEDS ))
+FOLD_POS=$(( SLURM_ARRAY_TASK_ID / N_SEEDS ))
+if [ "${FOLD_POS}" -ge "${N_FOLDS}" ]; then
     echo "[SKIP] task ${SLURM_ARRAY_TASK_ID}: >= ${N_FOLDS} folds requested (FOLDS=${FOLDS})"
     exit 0
 fi
-FOLD="${FOLDS_ARR[$SLURM_ARRAY_TASK_ID]}"
+FOLD="${FOLDS_ARR[$FOLD_POS]}"
+TRAINING_SEED="${SEEDS_ARR[$SEED_IDX]}"
 BYOL_SUBDIR_NAME="byol_preciseBN"
 
 # ── INDUCTIVE switch (outputs/logs/inductive/00_audit.md). Task-cell
@@ -121,7 +135,24 @@ else
     PROD_DIR="${SUPLAT_PERSIST_DIR}/outputs/final_classifiers"
     SPLITS_DIR="${SUPLAT_PERSIST_DIR}/outputs/data_splits/2/cross_val_${FOLD}"
 fi
-SEED=1
+
+# ── SEEDS / SEED_NOISE_ROOT (seed-variance replicates, outputs/logs/
+#    seed_noise/) -- see sbatch_prod_heads_nested_seed2_v1_pbn.sh's header
+#    for the general pattern (identical here). Unset: SEED stays the
+#    original hardcoded 1, OUT_DIR is unchanged, and every DRY_RUN command
+#    this script prints is byte-identical to pre-seed-noise behavior
+#    (tests/test_seed_noise_jobs_dry_run.py).
+SEED_NOISE_ROOT="${SEED_NOISE_ROOT:-}"
+
+if [ -n "${SEED_NOISE_ROOT}" ]; then
+    PROD_DIR="${SUPLAT_PERSIST_DIR}/${SEED_NOISE_ROOT}/final_classifiers"
+    NESTED_FINAL_ROOT="${SUPLAT_PERSIST_DIR}/${SEED_NOISE_ROOT}/final_byol/byol_runs"
+    SEED="${TRAINING_SEED}"
+    SEED_SUBDIR="/training_seed_${TRAINING_SEED}"
+else
+    SEED="${SEED:-1}"
+    SEED_SUBDIR=""
+fi
 F="1"
 
 mkdir -p "${PROD_DIR}"
@@ -153,7 +184,7 @@ resolve_backbone_dir() {
     sw_tag=$(nested_v1_sw_tag "${SW}")
     suffix=""
     [ "${SW}" != "0.0" ] && suffix="_labelfix"
-    echo "${NESTED_FINAL_ROOT}/${BACKBONE_CONFIG}_sw${sw_tag}_f${FF}${suffix}/data_seed_2/training_seed_2/cross_val_${FOLD}"
+    echo "${NESTED_FINAL_ROOT}/${BACKBONE_CONFIG}_sw${sw_tag}_f${FF}${suffix}/data_seed_2/training_seed_${TRAINING_SEED}/cross_val_${FOLD}"
 }
 
 assert_backbone_matches() {
@@ -231,8 +262,16 @@ for GROUP_TAG in "${GROUP_TAGS[@]}"; do
     echo "  ${GROUP_TAG}: ${!NAME_VAR}"
 done
 
-# ── 3 sw x 4 groups = 12 cells/fold ─────────────────────────────────────────
-SWS=("0.0" "0.05" "0.1")
+# ── 3 sw x 4 groups = 12 cells/fold -- UNLESS SEED_NOISE_ROOT is set, in
+#    which case restricted to sw in {0.0, 0.1} (see
+#    sbatch_prod_heads_nested_seed2_v1_pbn.sh's identical comment -- the
+#    seed-noise chain never trains an sw=0.05 backbone). Unset: identical
+#    3-sw enumeration as before. ────────────────────────────────────────────
+if [ -n "${SEED_NOISE_ROOT}" ]; then
+    SWS=("0.0" "0.1")
+else
+    SWS=("0.0" "0.05" "0.1")
+fi
 TASK="wsup"
 LABEL_SET="initial_pure"
 
@@ -253,7 +292,7 @@ for SW in "${SWS[@]}"; do
 
     for GROUP_TAG in "${GROUP_TAGS[@]}"; do
         N=$((N + 1))
-        OUT_DIR="${PROD_DIR}/${TASK}/${GROUP_TAG}/${RUN_SUFFIX}/cross_val_${FOLD}"
+        OUT_DIR="${PROD_DIR}/${TASK}/${GROUP_TAG}/${RUN_SUFFIX}/cross_val_${FOLD}${SEED_SUBDIR}"
 
         if [ -f "${OUT_DIR}/test_metrics.json" ]; then
             echo "[${N}/${TOTAL}] [${TASK}/${GROUP_TAG}/${RUN_SUFFIX}] SKIP (test_metrics.json already exists)"
