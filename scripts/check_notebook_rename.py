@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-REPO = Path("/users/mbredber/p3_SUPLAT")
+REPO = Path(__file__).resolve().parent.parent
 NEW_NB = REPO / "notebooks/classification_nested.ipynb"
 OLD_SOURCE_SNAPSHOT = REPO / "outputs/logs/notebook_rename/classification_nested_old_source.json"
 LOG_DIR = REPO / "outputs/logs/notebook_rename"
@@ -191,8 +191,8 @@ def static_check(report):
 
 def patch_out_dir(scratch_nb_path):
     nb = json.load(open(scratch_nb_path))
-    old_line = 'OUT_DIR = "/users/mbredber/p3_SUPLAT/outputs/notebook_nested_pbn"'
-    new_line = 'OUT_DIR = "/users/mbredber/p3_SUPLAT/outputs/logs/notebook_rename/run"'
+    old_line = f'OUT_DIR = "{REPO / "outputs/notebook_nested_pbn"}"'
+    new_line = f'OUT_DIR = "{REPO / "outputs/logs/notebook_rename/run"}"'
     patched = False
     for c in nb["cells"]:
         if c["cell_type"] != "code":

@@ -40,27 +40,33 @@
 #
 # Resumable: skipped per-fold if both _fold_parts CSVs for that fold already
 # exist (noise_robustness_nested.py itself has no such check -- it always
-# recomputes and overwrites, so this guard lives here instead).
+# recomputes and overwrites, so this guard lives here instead). This check
+# itself is skipped entirely under DRY_RUN=1 (see below) -- a dry run always
+# shows the command it would run, regardless of what output already exists.
 #
-# DRY_RUN=1: print the command this task would run, without running python
-# or touching disk.
+# DRY_RUN=1: print the command this task would run, without running python,
+# creating any directory, checking whether output already exists, or
+# touching disk in any other way.
 #
 # Run `mkdir -p outputs/logs/nested_v1/noise_robustness_pbn` before
 # submitting this job -- sbatch does not create missing --output/--error
 # directories.
 
-export PERSIST_DIR=/capstor/store/cscs/ska/sk036/p3_SUPLAT
+# SUPLAT_REPO_ROOT/SUPLAT_PERSIST_DIR overridable via env (so a DRY_RUN test
+# can point this script at a scratch tree instead of the real repo/persist
+# roots). Defaults unchanged.
+SUPLAT_REPO_ROOT="${SUPLAT_REPO_ROOT:-/users/mbredber/p3_SUPLAT}"
+SUPLAT_PERSIST_DIR="${SUPLAT_PERSIST_DIR:-/capstor/store/cscs/ska/sk036/p3_SUPLAT}"
+export PERSIST_DIR="${SUPLAT_PERSIST_DIR}"
 
 set -euo pipefail
 : "${PERSIST_DIR:?Set PERSIST_DIR}"
 : "${SLURM_ARRAY_TASK_ID:?This script must be submitted as a SLURM array job (--array=0-4)}"
 
 VENV=/users/mbredber/p3_SUPLAT/.venv
-PROJECT=/users/mbredber/p3_SUPLAT
 
+cd "${SUPLAT_REPO_ROOT}"
 source "${VENV}/bin/activate"
-cd "${PROJECT}"
-mkdir -p outputs/logs/nested_v1/noise_robustness_pbn
 
 DRY_RUN="${DRY_RUN:-0}"
 FOLD="${SLURM_ARRAY_TASK_ID}"
@@ -69,11 +75,14 @@ OUT_DIR="${PERSIST_DIR}/outputs/noise_robustness_nested_pbn"
 PARTS_DIR="${OUT_DIR}/_fold_parts"
 
 echo "=== noise_robustness_nested_pbn — fold ${FOLD} — $(date) ==="
+echo "REPO_ROOT: ${SUPLAT_REPO_ROOT}"
 echo "OUT_DIR: ${OUT_DIR}"
 
-if [ -f "${PARTS_DIR}/image_noise_fold${FOLD}.csv" ] && [ -f "${PARTS_DIR}/feature_noise_fold${FOLD}.csv" ]; then
-    echo "fold ${FOLD}: SKIP (both _fold_parts CSVs already exist)"
-    exit 0
+if [ "${DRY_RUN}" != "1" ]; then
+    if [ -f "${PARTS_DIR}/image_noise_fold${FOLD}.csv" ] && [ -f "${PARTS_DIR}/feature_noise_fold${FOLD}.csv" ]; then
+        echo "fold ${FOLD}: SKIP (both _fold_parts CSVs already exist)"
+        exit 0
+    fi
 fi
 
 CMD=(python scripts/noise_robustness_nested.py
