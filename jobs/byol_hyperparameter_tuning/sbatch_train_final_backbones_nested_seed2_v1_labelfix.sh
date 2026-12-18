@@ -258,7 +258,13 @@ if [ "${DRY_RUN}" != "1" ]; then
     "${CMD[@]}"
 
     RUN_DIR="${OUTPUT_TREE}/byol_runs/${RUN_NAME}/data_seed_2/training_seed_${TRAINING_SEED}"
-    HIST_PATH="${RUN_DIR}/cross_val_${fold}/data/byol/training_history.npy"
+    FOLD_DIR="${RUN_DIR}/cross_val_${fold}"
+    if [ ! -f "${FOLD_DIR}/byol_model_best.pt" ]; then
+        echo "ERROR: training finished but ${FOLD_DIR}/byol_model_best.pt is missing -- aborting." >&2
+        exit 1
+    fi
+
+    HIST_PATH="${FOLD_DIR}/data/byol/training_history.npy"
     if [ -f "${HIST_PATH}" ]; then
         python3 -c "
 import numpy as np

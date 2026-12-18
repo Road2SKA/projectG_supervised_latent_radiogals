@@ -129,6 +129,13 @@ for p in "${PIPELINES[@]}"; do
 done
 mkdir -p "${LOG_BASE}/${STAGE_DIR_NAME[4]}"
 
+# ── data_splits symlink for each pipeline's SEED_NOISE_ROOT -- see
+#    lib_data_splits_symlink.sh's own header for the why. ──────────────────
+source "$(dirname "${BASH_SOURCE[0]}")/lib_data_splits_symlink.sh"
+for p in "${PIPELINES[@]}"; do
+    ensure_data_splits_symlink "${PIPELINE_ROOT[$p]}"
+done
+
 ARR_LOGS() { echo --output="${LOG_BASE}/$1/${STAGE_DIR_NAME[$2]}/%x-%A_%a.out" --error="${LOG_BASE}/$1/${STAGE_DIR_NAME[$2]}/%x-%A_%a.err"; }
 ONE_LOGS() { echo --output="${LOG_BASE}/$1/${STAGE_DIR_NAME[$2]}/%x-%j.out"   --error="${LOG_BASE}/$1/${STAGE_DIR_NAME[$2]}/%x-%j.err"; }
 ONE_LOGS_SHARED() { echo --output="${LOG_BASE}/${STAGE_DIR_NAME[$1]}/%x-%j.out" --error="${LOG_BASE}/${STAGE_DIR_NAME[$1]}/%x-%j.err"; }
@@ -219,7 +226,13 @@ if should_run 4; then
         ALL_STAGE3_IDS+=("${JOB3_HEADS[$p]:-}" "${JOB3_KNNRF[$p]:-}")
     done
     DEP=$(build_dep "${ALL_STAGE3_IDS[@]}")
-    JOB4=$(submit JOB4 --export=ALL,SEEDS="${SEEDS}" $(ONE_LOGS_SHARED 4) ${DEP} \
+    # SEEDS here is "2 ${SEEDS}" -- the baseline replicate PLUS this chain's
+    # new ones -- NOT the bare ${SEEDS} stage 1-3 use. summarise_seed_noise.py's
+    # --seeds controls which replicates it reads at all; reusing the bare
+    # chain SEEDS would silently drop training_seed_2 from every n_trans/
+    # n_ind count (see outputs/logs/seed_noise/seed_noise.md 2026-12-18
+    # incident -- reported n=2 everywhere because this line did exactly that).
+    JOB4=$(submit JOB4 --export=ALL,SEEDS="2 ${SEEDS}" $(ONE_LOGS_SHARED 4) ${DEP} \
         jobs/seed_noise/sbatch_summarise_seed_noise.sh)
     IS_FIRST_SUBMITTED=0
 fi
